@@ -1,0 +1,31 @@
+param(
+    [string]$BlenderExe = ""
+)
+
+$ErrorActionPreference = "Stop"
+$projectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+
+if (-not $BlenderExe) {
+    $command = Get-Command blender -ErrorAction SilentlyContinue
+    if ($command) {
+        $BlenderExe = $command.Source
+    }
+}
+
+if (-not $BlenderExe) {
+    $portable = Join-Path $env:LOCALAPPDATA "CodexTools\Blender5.2\portable\blender-5.2.0-windows-x64\blender.exe"
+    if (Test-Path -LiteralPath $portable) {
+        $BlenderExe = $portable
+    }
+}
+
+if (-not $BlenderExe -or -not (Test-Path -LiteralPath $BlenderExe)) {
+    throw "Blender was not found. Pass the absolute blender.exe path with -BlenderExe."
+}
+
+& $BlenderExe --background --factory-startup --python (Join-Path $PSScriptRoot "generate_assets.py") -- $projectRoot
+if ($LASTEXITCODE -ne 0) {
+    throw "Blender asset generation failed (exit code: $LASTEXITCODE)."
+}
+
+Write-Host "Updated Blender assets: $projectRoot\public\models"
