@@ -2242,11 +2242,12 @@ function setGhost(type) {
 setGhost(selectedType);
 
 async function loadProductionBlenderAssets() {
+  const assetPath = filename => `${import.meta.env.BASE_URL}models/${filename}`;
   const results = await Promise.allSettled([
-    gltfLoader.loadAsync('/models/komugi.glb'),
-    gltfLoader.loadAsync('/models/mochiushi.glb'),
-    gltfLoader.loadAsync('/models/mofujii.glb'),
-    gltfLoader.loadAsync('/models/town_kit.glb')
+    gltfLoader.loadAsync(assetPath('komugi.glb')),
+    gltfLoader.loadAsync(assetPath('mochiushi.glb')),
+    gltfLoader.loadAsync(assetPath('mofujii.glb')),
+    gltfLoader.loadAsync(assetPath('town_kit.glb'))
   ]);
   const getScene = index => results[index].status === 'fulfilled' ? results[index].value.scene : null;
   blenderTemplates.cat = getScene(0);
