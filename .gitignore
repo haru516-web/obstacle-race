@@ -3,4 +3,6 @@ dist/
 *.log
 *.blend1
 blender/previews/
+__pycache__/
+*.pyc
 .DS_Store
