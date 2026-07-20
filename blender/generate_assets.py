@@ -316,278 +316,898 @@ def curve(name, points, bevel, item_material, parent=None, location=(0.0, 0.0, 0
     return obj
 
 
+def tune_character_surface(
+    item: bpy.types.Material,
+    *,
+    sheen: float = 0.08,
+    sheen_roughness: float = 0.58,
+    ior: float = 1.46,
+) -> bpy.types.Material:
+    """Give a character material a soft, production-friendly PBR response.
+
+    The exported glTF keeps the conventional base-colour/roughness values,
+    while Blender's master file retains the subtler fibre sheen for close-up
+    art direction and future texture baking.
+    """
+    shader = item.node_tree.nodes.get("Principled BSDF") if item.use_nodes else None
+    if not shader:
+        return item
+    for input_name in ("Sheen Weight", "Sheen"):
+        if shader.inputs.get(input_name):
+            shader.inputs[input_name].default_value = sheen
+            break
+    if shader.inputs.get("Sheen Roughness"):
+        shader.inputs["Sheen Roughness"].default_value = sheen_roughness
+    if shader.inputs.get("IOR"):
+        shader.inputs["IOR"].default_value = ior
+    return item
+
+
+def rounded_triangle_patch(name, location, width, height, depth, item_material, parent=None, role=None):
+    """A softly bevelled triangular prism for a readable cat nose."""
+    points = ((-width * 0.5, height * 0.34), (width * 0.5, height * 0.34), (0.0, -height * 0.56))
+    vertices = []
+    for side_y in (-depth, depth):
+        vertices.extend((x, side_y, z) for x, z in points)
+    faces = [
+        (0, 1, 2),
+        (5, 4, 3),
+        (0, 3, 4, 1),
+        (1, 4, 5, 2),
+        (2, 5, 3, 0),
+    ]
+    mesh_data = bpy.data.meshes.new(f"{name} sculpt")
+    mesh_data.from_pydata(vertices, [], faces)
+    mesh_data.update()
+    obj = bpy.data.objects.new(name, mesh_data)
+    bpy.context.scene.collection.objects.link(obj)
+    bevel_modifier = obj.modifiers.new("Rounded nose edge", "BEVEL")
+    bevel_modifier.width = min(width, height) * 0.16
+    bevel_modifier.segments = 4
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.modifier_apply(modifier=bevel_modifier.name)
+    return finish_object(obj, name, location, (1, 1, 1), item_material, parent, role)
+
+
 def build_komugi() -> bpy.types.Object:
-    orange = material("Komugi Orange", PALETTE["orange"], roughness=0.72, subsurface=0.055, coat=0.035)
-    orange_dark = material("Komugi Stripes", PALETTE["orange_dark"], roughness=0.76, subsurface=0.035)
-    cream = material("Komugi Cream", PALETTE["cream"], roughness=0.7, subsurface=0.065, coat=0.025)
-    paw = material("Komugi Paw", PALETTE["paw"], roughness=0.68, subsurface=0.07)
-    pink = material("Komugi Blush", PALETTE["pink"], roughness=0.66, subsurface=0.09, coat=0.025)
-    eye = material("Komugi Ink", PALETTE["eye"], roughness=0.38, subsurface=0.0, coat=0.18)
-    spark = material("Eye Spark", "#fffdf7", roughness=0.35)
-    blue = material("Frustration Drop", "#9edce5", roughness=0.32)
+    # Komugi is authored as a collection of animation-ready pieces, not a
+    # monolithic blob.  Each face, ear, paw and marking can be art-directed or
+    # replaced independently while preserving the names consumed by Three.js.
+    orange = tune_character_surface(material(
+        "Komugi Fur - Wheat Orange", "#f0a05c", roughness=0.58,
+        subsurface=0.075, coat=0.035, specular=0.27,
+    ), sheen=0.11, sheen_roughness=0.72)
+    orange_light = tune_character_surface(material(
+        "Komugi Fur - Sunlit Tips", "#f6b873", roughness=0.61,
+        subsurface=0.07, coat=0.025, specular=0.25,
+    ), sheen=0.12, sheen_roughness=0.76)
+    orange_dark = tune_character_surface(material(
+        "Komugi Fur - Cinnamon Markings", "#cf7638", roughness=0.64,
+        subsurface=0.045, coat=0.025, specular=0.24,
+    ), sheen=0.075, sheen_roughness=0.72)
+    cream = tune_character_surface(material(
+        "Komugi Fur - Vanilla Cream", "#fff0d1", roughness=0.6,
+        subsurface=0.085, coat=0.025, specular=0.25,
+    ), sheen=0.13, sheen_roughness=0.78)
+    paw = tune_character_surface(material(
+        "Komugi Paw Beans", "#eaa08f", roughness=0.53,
+        subsurface=0.11, coat=0.055, specular=0.31,
+    ), sheen=0.04, sheen_roughness=0.52)
+    pink = tune_character_surface(material(
+        "Komugi Blush", "#f29a91", roughness=0.62,
+        subsurface=0.10, coat=0.018, specular=0.24,
+    ), sheen=0.06, sheen_roughness=0.7)
+    nose_mat = tune_character_surface(material(
+        "Komugi Nose", "#b65f5a", roughness=0.42,
+        subsurface=0.045, coat=0.12, specular=0.34,
+    ), sheen=0.025, sheen_roughness=0.44)
+    eye = tune_character_surface(material(
+        "Komugi Eye - Cocoa Rim", "#3b2926", roughness=0.22,
+        subsurface=0.0, coat=0.32, specular=0.48,
+    ), sheen=0.0, ior=1.49)
+    iris = tune_character_surface(material(
+        "Komugi Eye - Amber Iris", "#b96535", roughness=0.2,
+        subsurface=0.0, coat=0.34, specular=0.5,
+    ), sheen=0.0, ior=1.49)
+    pupil = tune_character_surface(material(
+        "Komugi Eye - Deep Pupil", "#171416", roughness=0.16,
+        subsurface=0.0, coat=0.38, specular=0.52,
+    ), sheen=0.0, ior=1.5)
+    spark = material("Komugi Eye - Catchlight", "#fffdf7", roughness=0.12, coat=0.42, specular=0.52)
+    blue = material("Frustration Drop", "#9edce5", roughness=0.24, coat=0.28, specular=0.46)
 
     model = empty("model")
     model["asset"] = "komugi"
+    model["design_version"] = "komugi-hero-2"
+    model["design_notes"] = "layered stylized PBR cat; separated face, fur, ear and paw details"
+
+    # Primary silhouette: a grounded pear body and a broad, gently asymmetrical
+    # kitten head.  Overlaps deliberately hide hard seams under deformation.
     sculpted_blob(
-        "body", (0, 0.88, 0.035), (0.60, 0.68, 0.53), orange, model,
-        pear=0.34, asymmetry=0.34, cheek_bulge=0.05, bottom_flatten=0.46,
+        "body", (0, 0.91, 0.04), (0.66, 0.76, 0.57), orange, model,
+        pear=0.48, boxiness=0.12, asymmetry=0.28,
+        cheek_bulge=0.04, bottom_flatten=0.52, segments=48, rings=32,
     )
-    sculpted_blob("neckBlend", (0, 1.28, -0.01), (0.48, 0.35, 0.43), orange, model, asymmetry=0.16, segments=32, rings=20)
-    sculpted_blob("belly", (0.015, 0.84, -0.485), (0.35, 0.39, 0.12), cream, model, pear=0.18, asymmetry=0.22)
     sculpted_blob(
-        "head", (0, 1.94, -0.02), (1.12, 0.89, 0.79), orange, model,
-        boxiness=0.86, asymmetry=0.32, crown_dip=0.15, cheek_bulge=0.11, bottom_flatten=0.21,
-        segments=48, rings=34,
+        "neckBlend", (0, 1.34, -0.005), (0.59, 0.38, 0.56), orange, model,
+        pear=0.20, asymmetry=0.12, segments=38, rings=26,
+    )
+    torus("neckRuff", (0, 1.31, 0), 0.67, 0.105, (1.0, 0.78, 0.90), cream, model)
+    sculpted_blob(
+        "belly", (0.012, 0.86, -0.525), (0.38, 0.47, 0.105), cream, model,
+        pear=0.28, asymmetry=0.15, cheek_bulge=0.05, segments=42, rings=28,
+    )
+    # One broad chest ruff sits partly behind the belly.  It creates a soft
+    # scallop without reading as a row of beads at game distance.
+    sculpted_blob(
+        "chestRuff", (0, 1.20, -0.535), (0.31, 0.17, 0.065), cream, model,
+        pear=-0.22, boxiness=0.10, asymmetry=0.08, segments=34, rings=22,
+    )
+    sculpted_blob(
+        "head", (0, 1.96, -0.005), (1.06, 0.86, 0.77), orange, model,
+        boxiness=0.72, asymmetry=0.24, crown_dip=0.115,
+        cheek_bulge=0.15, bottom_flatten=0.24, segments=56, rings=38,
     )
 
-    left_ear = soft_cone("leftEar", (-0.70, 2.72, -0.015), 0.45, 0.86, (1.04, 1.0, 0.53), orange, model, tip_ratio=0.17)
-    right_ear = soft_cone("rightEar", (0.70, 2.72, -0.015), 0.45, 0.86, (1.04, 1.0, 0.53), orange, model, tip_ratio=0.17)
-    left_ear.rotation_euler[1] = -0.1
-    right_ear.rotation_euler[1] = 0.1
-    inner_l = soft_cone("innerL", (-0.70, 2.72, -0.26), 0.245, 0.53, (0.9, 1.0, 0.17), pink, model, tip_ratio=0.20)
-    inner_r = soft_cone("innerR", (0.70, 2.72, -0.26), 0.245, 0.53, (0.9, 1.0, 0.17), pink, model, tip_ratio=0.20)
+    # Separate outer shells, inner leather, rim fluff and crown tufts keep the
+    # ears readable when folded by the frustration animation.
+    left_ear = soft_cone("leftEar", (-0.68, 2.68, -0.005), 0.43, 0.88, (1.02, 1.0, 0.58), orange, model, tip_ratio=0.15)
+    right_ear = soft_cone("rightEar", (0.68, 2.68, -0.005), 0.43, 0.88, (1.02, 1.0, 0.58), orange, model, tip_ratio=0.15)
+    left_ear.rotation_euler[1] = -0.09
+    right_ear.rotation_euler[1] = 0.09
+    inner_l = soft_cone("innerL", (-0.68, 2.67, -0.205), 0.275, 0.61, (0.88, 0.94, 0.13), pink, model, tip_ratio=0.18)
+    inner_r = soft_cone("innerR", (0.68, 2.67, -0.205), 0.275, 0.61, (0.88, 0.94, 0.13), pink, model, tip_ratio=0.18)
+    inner_l.rotation_euler[1] = -0.09
+    inner_r.rotation_euler[1] = 0.09
+    for side, x, lean in (("L", -0.68, -0.09), ("R", 0.68, 0.09)):
+        ear_tip = soft_cone(
+            f"earBackTip{side}", (x, 2.99, 0.015), 0.155, 0.245,
+            (1.02, 1.0, 0.59), orange_dark, model, tip_ratio=0.14,
+        )
+        ear_tip.rotation_euler[1] = lean
+    for index, (x, y, lean) in enumerate(((-0.105, 2.74, -0.10), (0.0, 2.78, 0.02), (0.105, 2.73, 0.11))):
+        tuft = soft_cone(
+            f"crownTuft{index}", (x, y, -0.005), 0.078, 0.235 if index == 1 else 0.20,
+            (1.0, 1.0, 0.62), orange, model, tip_ratio=0.16,
+        )
+        tuft.rotation_euler[1] = lean
 
-    sculpted_blob("maskL", (-0.265, 1.72, -0.825), (0.52, 0.31, 0.13), cream, model, pear=0.08, asymmetry=0.28, cheek_bulge=0.12)
-    sculpted_blob("maskR", (0.265, 1.72, -0.825), (0.52, 0.31, 0.13), cream, model, pear=0.08, asymmetry=-0.23, cheek_bulge=0.12)
-    sculpted_blob("muzzleBlend", (0, 1.59, -0.853), (0.28, 0.17, 0.095), cream, model, asymmetry=0.12, segments=28, rings=18)
-    sculpted_blob("cheekL", (-0.635, 1.76, -0.92), (0.145, 0.082, 0.038), pink, model, asymmetry=0.25, segments=24, rings=16)
-    sculpted_blob("cheekR", (0.635, 1.76, -0.92), (0.145, 0.082, 0.038), pink, model, asymmetry=-0.18, segments=24, rings=16)
+    # Layered muzzle and chin are independent deformation targets.
+    sculpted_blob("maskL", (-0.255, 1.73, -0.785), (0.50, 0.30, 0.12), cream, model, pear=0.10, asymmetry=0.22, cheek_bulge=0.15, segments=42, rings=28)
+    sculpted_blob("maskR", (0.255, 1.73, -0.785), (0.50, 0.30, 0.12), cream, model, pear=0.10, asymmetry=-0.19, cheek_bulge=0.15, segments=42, rings=28)
+    sculpted_blob("muzzleBlend", (0, 1.61, -0.855), (0.285, 0.18, 0.075), cream, model, pear=0.14, asymmetry=0.08, segments=32, rings=22)
+    sculpted_blob("chin", (0, 1.53, -0.82), (0.19, 0.105, 0.055), cream, model, pear=0.24, asymmetry=-0.06, segments=28, rings=18)
+    sculpted_blob("cheekL", (-0.625, 1.77, -0.845), (0.16, 0.09, 0.028), pink, model, asymmetry=0.22, segments=28, rings=18)
+    sculpted_blob("cheekR", (0.625, 1.77, -0.845), (0.16, 0.09, 0.028), pink, model, asymmetry=-0.18, segments=28, rings=18)
     drop_l = uv_sphere("frustrationDropL", (-0.48, 1.99, -0.99), (0.038, 0.085, 0.025), blue, model, segments=20, rings=12)
     drop_r = uv_sphere("frustrationDropR", (0.48, 1.99, -0.99), (0.038, 0.085, 0.025), blue, model, segments=20, rings=12)
     drop_l.hide_render = drop_r.hide_render = True
 
-    sculpted_blob("eyeL", (-0.305, 2.055, -0.93), (0.086, 0.132, 0.046), eye, model, asymmetry=0.12, segments=28, rings=18)
-    sculpted_blob("eyeR", (0.305, 2.055, -0.93), (0.086, 0.132, 0.046), eye, model, asymmetry=-0.12, segments=28, rings=18)
-    uv_sphere("eyeSparkL", (-0.336, 2.095, -0.969), (0.022, 0.029, 0.010), spark, model, segments=20, rings=12)
-    uv_sphere("eyeSparkR", (0.288, 2.095, -0.969), (0.022, 0.029, 0.010), spark, model, segments=20, rings=12)
-    uv_sphere("eyeSparkL2", (-0.282, 2.005, -0.968), (0.011, 0.014, 0.006), spark, model, segments=16, rings=10)
-    uv_sphere("eyeSparkR2", (0.34, 2.005, -0.968), (0.011, 0.014, 0.006), spark, model, segments=16, rings=10)
+    # Eye roots are named animation groups.  Their layered children inherit
+    # blinking and squash instead of leaving catchlights floating in mid-air.
+    for side, x, asymmetry in (("L", -0.32, 0.10), ("R", 0.32, -0.10)):
+        eye_root = empty(f"eye{side}", model, (x, 2.075, -0.798))
+        sculpted_blob(
+            f"eyeRim{side}", (0, 0, 0), (0.128, 0.174, 0.042), eye,
+            eye_root, asymmetry=asymmetry, segments=34, rings=22,
+        )
+        sculpted_blob(
+            f"eyeIris{side}", (0, -0.010, -0.047), (0.080, 0.116, 0.018), iris,
+            eye_root, asymmetry=-asymmetry, segments=30, rings=20,
+        )
+        sculpted_blob(
+            f"eyePupil{side}", (0, 0.002, -0.067), (0.041, 0.083, 0.010), pupil,
+            eye_root, asymmetry=asymmetry, segments=26, rings=18,
+        )
+        highlight_x = -0.035 if side == "L" else -0.025
+        uv_sphere(
+            f"eyeSpark{side}", (highlight_x, 0.052, -0.082),
+            (0.027, 0.035, 0.008), spark, eye_root, segments=20, rings=12,
+        )
+        uv_sphere(
+            f"eyeSpark{side}2", (0.032, -0.052, -0.081),
+            (0.012, 0.016, 0.006), spark, eye_root, segments=16, rings=10,
+        )
 
-    brow_l = rounded_cube("browL", (-0.32, 2.31, -0.935), (0.040, 0.118, 0.024), eye, model, bevel=0.45)
-    brow_r = rounded_cube("browR", (0.32, 2.31, -0.935), (0.040, 0.118, 0.024), eye, model, bevel=0.45)
-    brow_l.rotation_euler[1] = -0.50
-    brow_r.rotation_euler[1] = 0.50
-    nose = soft_cone("nose", (0, 1.79, -1.0), 0.074, 0.085, (1, 0.55, 1), eye, model, tip_ratio=0.08)
-    nose.rotation_euler[0] = math.pi / 2
-    curve("mouthL", [(0, 0, 0), (-0.047, -0.042, 0), (-0.105, 0.002, 0)], 0.018, eye, model, (-0.005, 1.69, -1.006))
-    curve("mouthR", [(0, 0, 0), (0.047, -0.042, 0), (0.105, 0.002, 0)], 0.018, eye, model, (0.005, 1.69, -1.006))
-    pout = curve("pout", [(-0.1, 0, 0), (0, 0.055, 0), (0.1, 0, 0)], 0.025, eye, model, (0, 1.64, -1.015))
+    brow_l = curve("browL", [(-0.105, -0.012, 0), (0, 0.025, -0.003), (0.105, 0, 0)], 0.020, orange_dark, model, (-0.32, 2.35, -0.805))
+    brow_r = curve("browR", [(-0.105, 0, 0), (0, 0.025, -0.003), (0.105, -0.012, 0)], 0.020, orange_dark, model, (0.32, 2.35, -0.805))
+    brow_l.rotation_euler[1] = -0.08
+    brow_r.rotation_euler[1] = 0.08
+    rounded_triangle_patch("nose", (0, 1.79, -0.925), 0.145, 0.105, 0.026, nose_mat, model, "nose")
+    sculpted_blob("noseGlint", (-0.026, 1.815, -0.955), (0.022, 0.013, 0.006), spark, model, segments=14, rings=8)
+    curve("mouthL", [(0, 0, 0), (-0.045, -0.046, 0), (-0.112, -0.003, 0)], 0.015, eye, model, (-0.004, 1.70, -0.938))
+    curve("mouthR", [(0, 0, 0), (0.045, -0.046, 0), (0.112, -0.003, 0)], 0.015, eye, model, (0.004, 1.70, -0.938))
+    pout = curve("pout", [(-0.105, 0, 0), (0, 0.058, 0), (0.105, 0, 0)], 0.023, eye, model, (0, 1.64, -0.946))
     pout.hide_render = True
 
     # Whisker pores and gently uneven whiskers make the face read as a hand-
     # sculpted cat at close camera angles without competing with the expression.
-    for side, x in (("L", -0.41), ("R", 0.41)):
+    for side, x in (("L", -0.405), ("R", 0.405)):
         direction = -1 if side == "L" else 1
         for dot_index, (dx, dy) in enumerate(((0.0, 0.03), (0.055 * direction, 0.0), (0.018 * direction, -0.052))):
             uv_sphere(
-                f"whiskerDot{side}{dot_index}", (x + dx, 1.71 + dy, -0.975),
-                (0.013, 0.013, 0.008), eye, model, segments=12, rings=8,
+                f"whiskerDot{side}{dot_index}", (x + dx, 1.72 + dy, -0.922),
+                (0.011, 0.011, 0.006), eye, model, segments=12, rings=8,
             )
-        for whisker_index, rise in enumerate((0.055, -0.01, -0.075)):
+        for whisker_index, rise in enumerate((0.060, -0.006, -0.074)):
             start_x = x + direction * 0.09
             curve(
                 f"whisker{side}{whisker_index}",
-                [(0, 0, 0), (direction * 0.17, rise * 0.35, 0), (direction * 0.36, rise, 0)],
-                0.009, eye, model, (start_x, 1.72 + rise * 0.15, -0.974),
+                [(0, 0, 0), (direction * 0.18, rise * 0.28, -0.005), (direction * 0.39, rise, 0.016)],
+                0.0065, eye, model, (start_x, 1.73 + rise * 0.14, -0.918),
             )
 
-    for index, x in enumerate((-0.27, 0.0, 0.27)):
-        height = 0.26 if index == 1 else 0.21
-        drift = -0.015 if index == 0 else (0.012 if index == 2 else 0.0)
-        curve(
-            f"stripeFront{index}",
-            [(drift, height * 0.52, 0), (0, 0.02, -0.008), (drift * -0.4, -height * 0.50, 0)],
-            0.040 if index == 1 else 0.036,
-            orange_dark,
-            model,
-            (x, 2.54, -0.858),
+    # Organic, shallow markings replace the former raised "stuck-on" rods.
+    for index, x in enumerate((-0.245, 0.0, 0.245)):
+        height = 0.155 if index == 1 else 0.13
+        patch = irregular_patch(
+            f"stripeFront{index}", (x, 2.54 + (0.025 if index == 1 else 0), -0.615),
+            (0.052 if index == 1 else 0.045, height, 0.013), orange_dark,
+            model, seed=1.8 + index * 1.9, points=22, wobble_strength=0.55,
         )
+        patch.rotation_euler[1] = (-0.05 + index * 0.05)
 
-    sculpted_blob("armL", (-0.32, 1.02, -0.405), (0.145, 0.225, 0.112), orange, model, pear=0.22, asymmetry=0.26, segments=28, rings=18)
-    sculpted_blob("armR", (0.32, 1.02, -0.405), (0.145, 0.225, 0.112), orange, model, pear=0.22, asymmetry=-0.21, segments=28, rings=18)
-    sculpted_blob("pawPadL", (-0.32, 0.93, -0.515), (0.092, 0.062, 0.024), paw, model, asymmetry=0.18, segments=22, rings=14)
-    sculpted_blob("pawPadR", (0.32, 0.93, -0.515), (0.092, 0.062, 0.024), paw, model, asymmetry=-0.18, segments=22, rings=14)
-    for side, x in (("L", -0.35), ("R", 0.35)):
-        for finger_index, offset in enumerate((-0.035, 0.035)):
-            curve(f"finger{side}{finger_index}", [(0, 0, 0), (0.015, -0.04, 0)], 0.009, orange_dark, model, (x + offset - (0.03 if side == "L" else -0.03), 0.96, -0.54))
-    sculpted_blob("footL", (-0.27, 0.235, -0.035), (0.225, 0.115, 0.265), orange, model, asymmetry=0.28, bottom_flatten=0.55, segments=30, rings=20)
-    sculpted_blob("footR", (0.27, 0.235, -0.035), (0.225, 0.115, 0.265), orange, model, asymmetry=-0.22, bottom_flatten=0.55, segments=30, rings=20)
+    sculpted_blob("armL", (-0.45, 1.08, -0.43), (0.17, 0.27, 0.125), orange, model, pear=0.30, asymmetry=0.22, segments=34, rings=22)
+    sculpted_blob("armR", (0.45, 1.08, -0.43), (0.17, 0.27, 0.125), orange, model, pear=0.30, asymmetry=-0.19, segments=34, rings=22)
+    sculpted_blob("pawPadL", (-0.45, 0.95, -0.548), (0.098, 0.071, 0.022), paw, model, asymmetry=0.14, segments=24, rings=16)
+    sculpted_blob("pawPadR", (0.45, 0.95, -0.548), (0.098, 0.071, 0.022), paw, model, asymmetry=-0.14, segments=24, rings=16)
+    for side, x, direction in (("L", -0.45, -1), ("R", 0.45, 1)):
+        for finger_index, offset in enumerate((-0.044, 0.0, 0.044)):
+            curve(
+                f"finger{side}{finger_index}", [(0, 0, 0), (direction * 0.006, -0.045, 0)],
+                0.007, orange_dark, model, (x + offset, 0.985, -0.568),
+            )
+        sculpted_blob(
+            f"wristTuft{side}", (x + direction * 0.08, 1.20, -0.44),
+            (0.105, 0.07, 0.055), orange_light, model, pear=-0.25,
+            asymmetry=direction * 0.2, segments=22, rings=14,
+        )
+    sculpted_blob("footL", (-0.30, 0.235, -0.035), (0.25, 0.13, 0.29), orange, model, asymmetry=0.24, bottom_flatten=0.66, segments=38, rings=24)
+    sculpted_blob("footR", (0.30, 0.235, -0.035), (0.25, 0.13, 0.29), orange, model, asymmetry=-0.20, bottom_flatten=0.66, segments=38, rings=24)
     # The soles only become obvious when Komugi is lifted or gently thrown.
     # That hidden reward makes the new grab interaction feel authored from all
     # angles instead of exposing an unfinished underside.
-    sculpted_blob("solePadL", (-0.27, 0.205, -0.305), (0.092, 0.052, 0.022), paw, model, asymmetry=0.18, segments=20, rings=12)
-    sculpted_blob("solePadR", (0.27, 0.205, -0.305), (0.092, 0.052, 0.022), paw, model, asymmetry=-0.18, segments=20, rings=12)
-    curve("toeL", [(-0.04, 0, 0), (0, -0.025, 0), (0.04, 0, 0)], 0.010, orange_dark, model, (-0.27, 0.22, -0.305))
-    curve("toeR", [(-0.04, 0, 0), (0, -0.025, 0), (0.04, 0, 0)], 0.010, orange_dark, model, (0.27, 0.22, -0.305))
+    for side, x, direction in (("L", -0.30, -1), ("R", 0.30, 1)):
+        sculpted_blob(
+            f"solePad{side}", (x, 0.19, -0.318), (0.105, 0.060, 0.021),
+            paw, model, asymmetry=direction * -0.16, segments=24, rings=16,
+        )
+        for bean_index, (dx, dy) in enumerate(((-0.072, 0.075), (0, 0.092), (0.072, 0.075))):
+            sculpted_blob(
+                f"toeBean{side}{bean_index}", (x + dx, 0.19 + dy, -0.316),
+                (0.035, 0.028, 0.014), paw, model,
+                asymmetry=direction * 0.12, segments=18, rings=12,
+            )
+        for toe_index, dx in enumerate((-0.078, 0, 0.078)):
+            curve(
+                f"toeLine{side}{toe_index}", [(0, 0.025, 0), (0, -0.025, 0)],
+                0.0065, orange_dark, model, (x + dx, 0.31, -0.316),
+            )
 
     tail_pivot = empty("tailPivot", model, (-0.56, 0.73, 0.25))
-    curve("tail", [(0.0, 0.0, 0), (-0.36, 0.02, 0.06), (-0.55, 0.2, 0.11), (-0.42, 0.39, 0.08), (-0.18, 0.43, 0.03)], 0.105, orange, tail_pivot)
+    tail_points = [(0.0, 0.0, 0), (-0.36, 0.02, 0.06), (-0.55, 0.2, 0.11), (-0.42, 0.39, 0.08), (-0.18, 0.43, 0.03)]
+    curve("tail", tail_points, 0.115, orange, tail_pivot)
+    curve("tailCinnamonBand", [(-0.50, 0.25, 0.10), (-0.47, 0.34, 0.095), (-0.40, 0.39, 0.08)], 0.118, orange_dark, tail_pivot)
+    # A rounded puff avoids the flat cut of an overlaid curve segment when the
+    # tail is viewed from behind during a throw.
+    sculpted_blob(
+        "tailCreamTip", (-0.18, 0.43, 0.03), (0.145, 0.14, 0.135), cream,
+        tail_pivot, pear=-0.30, asymmetry=0.18, segments=28, rings=18,
+    )
     curve("rumpLine", [(-0.11, 0, 0), (0, -0.05, 0), (0.11, 0, 0)], 0.022, orange_dark, model, (0, 0.67, 0.59))
     for index, x in enumerate((-0.26, 0.0, 0.26)):
-        curve(
-            f"stripeBack{index}", [(0, 0.11, 0), (0, 0, -0.01), (0, -0.11, 0)],
-            0.034 if index == 1 else 0.030, orange_dark, model, (x, 2.38, 0.75),
+        irregular_patch(
+            f"stripeBack{index}", (x, 2.39, 0.735),
+            (0.044 if index == 1 else 0.038, 0.13 if index == 1 else 0.11, 0.012),
+            orange_dark, model, seed=6.3 + index * 1.4, points=20, wobble_strength=0.5,
+        )
+    for side, x in (("L", -0.33), ("R", 0.33)):
+        irregular_patch(
+            f"backHaunchMark{side}", (x, 1.04, 0.59), (0.11, 0.045, 0.012),
+            orange_dark, model, seed=8.2 + (0.7 if side == "R" else 0),
+            points=20, wobble_strength=0.58,
         )
     return model
 
 
 def build_cow() -> bpy.types.Object:
-    white = material("Mochiushi Milk", "#fff9e9", roughness=0.7, subsurface=0.06, coat=0.03)
-    spot = material("Mochiushi Spots", PALETTE["cow_spot"], roughness=0.75, subsurface=0.025)
-    belly = material("Mochiushi Belly", PALETTE["cow_belly"], roughness=0.9, subsurface=0.0, coat=0.0, specular=0.0)
-    pink = material("Mochiushi Cheeks", PALETTE["pink"], roughness=0.62, subsurface=0.095, coat=0.035)
-    ink = material("Mochiushi Ink", PALETTE["eye"], roughness=0.38, subsurface=0.0, coat=0.16)
-    hoof = material("Mochiushi Hoof Lines", "#7b6258", roughness=0.62, subsurface=0.015)
+    # Twelve shared PBR surfaces keep the art direction controlled and the GLB
+    # economical.  Broad fur areas are matte with fibre sheen; only eyes,
+    # keratin and the moist nose carry a tighter highlight.
+    milk = tune_character_surface(material(
+        "Mochiushi Fur - Warm Milk", "#fff8e8", roughness=0.79,
+        subsurface=0.065, coat=0.018, specular=0.30,
+    ), sheen=0.105, sheen_roughness=0.66)
+    milk_shadow = tune_character_surface(material(
+        "Mochiushi Fur - Milk Shadow", "#eadfcd", roughness=0.82,
+        subsurface=0.055, coat=0.015, specular=0.28,
+    ), sheen=0.09, sheen_roughness=0.68)
+    spot = tune_character_surface(material(
+        "Mochiushi Fur - Cocoa Spots", "#4c3b38", roughness=0.76,
+        subsurface=0.035, coat=0.018, specular=0.30,
+    ), sheen=0.085, sheen_roughness=0.64)
+    strawberry = tune_character_surface(material(
+        "Mochiushi Skin - Strawberry Blush", "#ef8e86", roughness=0.58,
+        subsurface=0.105, coat=0.055, specular=0.34,
+    ), sheen=0.04, sheen_roughness=0.53)
+    belly_mat = tune_character_surface(material(
+        "Mochiushi Fur - Strawberry Belly", "#f5aaa0", roughness=0.72,
+        subsurface=0.08, coat=0.025, specular=0.29,
+    ), sheen=0.085, sheen_roughness=0.61)
+    horn_mat = tune_character_surface(material(
+        "Mochiushi Horn - Oat Keratin", "#caae88", roughness=0.48,
+        subsurface=0.018, coat=0.15, specular=0.39,
+    ), sheen=0.015, sheen_roughness=0.44, ior=1.51)
+    hoof_mat = tune_character_surface(material(
+        "Mochiushi Hoof - Cocoa Keratin", "#70564d", roughness=0.50,
+        subsurface=0.015, coat=0.13, specular=0.38,
+    ), sheen=0.01, sheen_roughness=0.46, ior=1.51)
+    eye_rim = tune_character_surface(material(
+        "Mochiushi Eye - Cocoa Rim", "#392b2a", roughness=0.24,
+        subsurface=0.0, coat=0.30, specular=0.48,
+    ), sheen=0.0, ior=1.49)
+    iris = tune_character_surface(material(
+        "Mochiushi Eye - Honey Iris", "#b86e42", roughness=0.20,
+        subsurface=0.0, coat=0.36, specular=0.52,
+    ), sheen=0.0, ior=1.49)
+    pupil = tune_character_surface(material(
+        "Mochiushi Eye - Deep Pupil", "#161416", roughness=0.14,
+        subsurface=0.0, coat=0.42, specular=0.54,
+    ), sheen=0.0, ior=1.50)
+    catchlight = material(
+        "Mochiushi Eye - Catchlight", "#fffef8", roughness=0.10,
+        subsurface=0.0, coat=0.46, specular=0.55,
+    )
+    nose_mat = tune_character_surface(material(
+        "Mochiushi Nose - Berry Leather", "#a85455", roughness=0.35,
+        subsurface=0.055, coat=0.18, specular=0.42,
+    ), sheen=0.015, sheen_roughness=0.43, ior=1.47)
+
+    def authored(obj, part: str, material_role: str) -> bpy.types.Object:
+        obj["part"] = part
+        obj["material_role"] = material_role
+        return obj
 
     model = empty("model")
     model["asset"] = "mochiushi"
-    sculpted_blob(
-        "body", (0, 1.17, 0.035), (1.19, 1.30, 0.95), white, model,
-        pear=0.72, asymmetry=0.38, cheek_bulge=0.08, bottom_flatten=0.48,
-        segments=52, rings=36,
-    )
-    sculpted_blob("head", (-0.015, 2.08, -0.045), (0.81, 0.68, 0.66), white, model, pear=0.16, boxiness=0.12, asymmetry=-0.25, cheek_bulge=0.10)
-    sculpted_blob("headBlend", (0, 1.71, -0.06), (0.80, 0.58, 0.72), white, model, pear=0.38, asymmetry=0.14, segments=34, rings=22)
-    # The belly is a shallow soft cushion, pushed just far enough forward to
-    # avoid the white torso intersecting its centre under oblique cameras.
-    sculpted_blob(
-        "belly", (0, 1.01, -1.005), (0.84, 0.90, 0.085), belly, model,
-        pear=0.34, asymmetry=0.18, bottom_flatten=0.22, segments=48, rings=32,
-    )
-    for patch_index, (name, loc, size, seed) in enumerate((
-        ("spotShoulder", (-0.63, 2.34, -0.60), (0.25, 0.31, 0.024), 0.4),
-        ("spotSide", (0.91, 1.19, -0.88), (0.35, 0.60, 0.024), 1.8),
-        ("spotCrown", (-0.39, 2.48, -0.49), (0.24, 0.27, 0.023), 3.1),
-        ("spotBackL", (-0.62, 1.25, 0.94), (0.43, 0.60, 0.022), 4.2),
-        ("spotBackR", (0.73, 0.86, 0.91), (0.39, 0.57, 0.022), 5.4),
-        ("spotBackSmall", (0.18, 1.48, 0.96), (0.23, 0.26, 0.020), 6.5),
-    )):
-        patch = irregular_patch(name, loc, size, spot, model, seed=seed, points=32)
-        if name == "spotSide":
-            patch.rotation_euler[2] = -0.18
-    sculpted_blob("cheekL", (-0.57, 1.94, -0.89), (0.49, 0.43, 0.12), pink, model, pear=0.15, asymmetry=0.30, cheek_bulge=0.14, segments=38, rings=24)
-    sculpted_blob("cheekR", (0.57, 1.94, -0.89), (0.49, 0.43, 0.12), pink, model, pear=0.15, asymmetry=-0.25, cheek_bulge=0.14, segments=38, rings=24)
-    sculpted_blob("eyeL", (-0.14, 2.15, -1.035), (0.072, 0.061, 0.027), ink, model, asymmetry=0.10, segments=24, rings=16)
-    sculpted_blob("eyeR", (0.14, 2.15, -1.035), (0.072, 0.061, 0.027), ink, model, asymmetry=-0.10, segments=24, rings=16)
-    uv_sphere("cowEyeSparkL", (-0.16, 2.17, -1.058), (0.017, 0.021, 0.008), material("Mochiushi Eye Spark", "#fffdf7", roughness=0.34), model, segments=16, rings=10)
-    uv_sphere("cowEyeSparkR", (0.12, 2.17, -1.058), (0.017, 0.021, 0.008), material("Mochiushi Eye Spark", "#fffdf7", roughness=0.34), model, segments=16, rings=10)
-    brow_l = rounded_cube("browL", (-0.18, 2.31, -1.02), (0.025, 0.082, 0.018), ink, model, bevel=0.38)
-    brow_r = rounded_cube("browR", (0.18, 2.31, -1.02), (0.025, 0.082, 0.018), ink, model, bevel=0.38)
-    brow_l.rotation_euler[1] = -0.28
-    brow_r.rotation_euler[1] = 0.28
-    sculpted_blob("earL", (-0.67, 2.54, -0.015), (0.205, 0.285, 0.185), spot, model, pear=-0.20, asymmetry=0.28, segments=30, rings=20)
-    ear_r = sculpted_blob("earR", (0.84, 2.31, -0.17), (0.37, 0.52, 0.16), white, model, pear=-0.32, asymmetry=-0.32, segments=38, rings=24)
-    ear_r.rotation_euler[1] = -0.45
-    ear_spot = irregular_patch("earRSpot", (0.86, 2.40, -0.31), (0.25, 0.35, 0.038), spot, model, seed=2.3, points=24)
-    ear_spot.rotation_euler[1] = -0.45
-    ear_inner = irregular_patch("earRInner", (0.87, 2.17, -0.33), (0.215, 0.30, 0.026), pink, model, seed=4.6, points=24)
-    ear_inner.rotation_euler[1] = -0.45
-    sculpted_blob("nose", (0, 2.015, -1.045), (0.052, 0.031, 0.023), ink, model, asymmetry=0.08, segments=20, rings=14)
-    curve("mouthL", [(0,0,0),(-0.04,-0.03,0),(-0.085,0.004,0)], 0.012, ink, model, (-0.004,1.96,-1.047))
-    curve("mouthR", [(0,0,0),(0.04,-0.03,0),(0.085,0.004,0)], 0.012, ink, model, (0.004,1.96,-1.047))
-    pout = curve("pout", [(-0.105,0,0),(0,0.052,0),(0.105,0,0)], 0.020, ink, model, (0,1.92,-1.055))
+    model["design_version"] = "mochiushi-hero-2"
+    model["design_notes"] = "eight-direction baby cow; layered face, hooves, horns, markings and tail"
+    model["units"] = "meters"
+
+    # Primary masses form one soft, throwable bean: a low barrel body, a
+    # tucked neck bridge and a broad calf head.  The overlaps deliberately
+    # hide hard seams during squash, grabbing and impact animation.
+    authored(sculpted_blob(
+        "body", (0, 0.99, 0.055), (0.90, 0.98, 0.69), milk, model,
+        pear=0.58, boxiness=0.12, asymmetry=0.30, cheek_bulge=0.05,
+        bottom_flatten=0.50, segments=54, rings=38,
+    ), "primary_body", "soft_fur")
+    authored(sculpted_blob(
+        "headBlend", (0.0, 1.52, 0.015), (0.68, 0.43, 0.59), milk_shadow, model,
+        pear=0.32, boxiness=0.08, asymmetry=0.12,
+        bottom_flatten=0.12, segments=38, rings=26,
+    ), "neck_transition", "soft_fur_shadow")
+    authored(sculpted_blob(
+        "head", (-0.012, 2.00, -0.025), (0.82, 0.70, 0.65), milk, model,
+        pear=0.12, boxiness=0.24, asymmetry=-0.19, crown_dip=0.035,
+        cheek_bulge=0.14, bottom_flatten=0.18, segments=56, rings=38,
+    ), "primary_head", "soft_fur")
+    authored(sculpted_blob(
+        "belly", (0.008, 0.92, -0.665), (0.53, 0.57, 0.078), belly_mat, model,
+        pear=0.34, boxiness=0.08, asymmetry=0.14,
+        bottom_flatten=0.22, segments=44, rings=30,
+    ), "strawberry_belly", "soft_fur_accent")
+
+    # A layered muzzle gives the face an actual bridge, soft lips and nasal
+    # volume instead of decals floating on the skull.
+    authored(sculpted_blob(
+        "muzzle", (0, 1.80, -0.610), (0.44, 0.29, 0.135), milk_shadow, model,
+        pear=0.10, boxiness=0.18, asymmetry=0.08, cheek_bulge=0.10,
+        segments=40, rings=26,
+    ), "muzzle_cushion", "short_fur")
+    authored(sculpted_blob(
+        "snout", (0, 1.79, -0.730), (0.31, 0.18, 0.073), strawberry, model,
+        pear=-0.08, boxiness=0.18, asymmetry=-0.06, segments=36, rings=24,
+    ), "snout_leather", "soft_skin")
+    authored(sculpted_blob(
+        "nose", (0, 1.835, -0.804), (0.105, 0.066, 0.028), nose_mat, model,
+        boxiness=0.18, asymmetry=0.10, segments=28, rings=18,
+    ), "nose_plane", "moist_leather")
+    for side, x in (("L", -0.095), ("R", 0.095)):
+        authored(sculpted_blob(
+            f"nostril{side}", (x, 1.825, -0.823), (0.030, 0.019, 0.009), pupil,
+            model, asymmetry=0.12 if side == "L" else -0.12,
+            segments=18, rings=10,
+        ), "nostril", "eye_dark")
+    authored(curve(
+        "mouthL", [(0, 0, 0), (-0.055, -0.040, 0), (-0.128, -0.004, 0)],
+        0.014, pupil, model, (-0.004, 1.705, -0.787), "eye_dark",
+    ), "mouth_line", "eye_dark")
+    authored(curve(
+        "mouthR", [(0, 0, 0), (0.055, -0.040, 0), (0.128, -0.004, 0)],
+        0.014, pupil, model, (0.004, 1.705, -0.787), "eye_dark",
+    ), "mouth_line", "eye_dark")
+    pout = authored(curve(
+        "pout", [(-0.13, 0, 0), (0, 0.06, 0), (0.13, 0, 0)],
+        0.022, pupil, model, (0, 1.675, -0.798), "eye_dark",
+    ), "expression_pout", "eye_dark")
     pout.hide_render = True
-    sculpted_blob("armL", (-0.43, 1.64, -0.985), (0.16, 0.185, 0.07), white, model, pear=0.30, asymmetry=0.28, segments=28, rings=18)
-    sculpted_blob("armR", (0.43, 1.64, -0.985), (0.16, 0.185, 0.07), white, model, pear=0.30, asymmetry=-0.22, segments=28, rings=18)
-    for side, x in (("L", -0.43), ("R", 0.43)):
-        curve(f"cowFinger{side}", [(-0.035,0,0),(0,-0.024,0),(0.035,0,0)], 0.009, hoof, model, (x, 1.60, -1.057))
-    sculpted_blob("footL", (-0.70, 0.13, -0.66), (0.19, 0.070, 0.16), white, model, asymmetry=0.30, bottom_flatten=0.58, segments=28, rings=18)
-    sculpted_blob("footR", (0.70, 0.13, -0.66), (0.19, 0.070, 0.16), white, model, asymmetry=-0.24, bottom_flatten=0.58, segments=28, rings=18)
-    curve("hoofL", [(-0.035,0,0),(0,-0.020,0),(0.035,0,0)], 0.008, hoof, model, (-0.70,0.11,-0.825))
-    curve("hoofR", [(-0.035,0,0),(0,-0.020,0),(0.035,0,0)], 0.008, hoof, model, (0.70,0.11,-0.825))
-    tail_pivot = empty("tailPivot", model, (0.93, 0.75, 0.35))
-    curve("tail", [(0, 0, 0), (0.25, 0.0, 0.06), (0.3, 0.18, 0.1)], 0.07, spot, tail_pivot)
-    uv_sphere("tailTuft", (0.3, 0.2, 0.1), (0.17, 0.2, 0.16), spot, tail_pivot)
+
+    # The strawberry cheeks stay generous enough to squeeze, while a thinner
+    # depth keeps the muzzle and eyes readable at close camera distances.
+    for side, x, asymmetry in (("L", -0.485, 0.24), ("R", 0.485, -0.20)):
+        authored(sculpted_blob(
+            f"cheek{side}", (x, 1.88, -0.650), (0.225, 0.175, 0.070),
+            strawberry, model, pear=0.08, asymmetry=asymmetry,
+            cheek_bulge=0.12, segments=32, rings=20,
+        ), "squeeze_cheek", "soft_skin")
+
+    # Eyes are grouped so the existing blink/squash animation moves the rim,
+    # iris, pupil and both catchlights as one anatomical unit.
+    for side, x, asymmetry in (("L", -0.255, 0.10), ("R", 0.255, -0.10)):
+        eye_root = empty(f"eye{side}", model, (x, 2.115, -0.640))
+        eye_root["part"] = "eye_unit"
+        authored(sculpted_blob(
+            f"eyeRim{side}", (0, 0, 0), (0.112, 0.145, 0.040), eye_rim,
+            eye_root, asymmetry=asymmetry, segments=34, rings=22,
+        ), "eye_rim", "glossy_eye")
+        authored(sculpted_blob(
+            f"eyeIris{side}", (0, -0.004, -0.043), (0.073, 0.099, 0.017), iris,
+            eye_root, asymmetry=-asymmetry, segments=30, rings=20,
+        ), "iris", "glossy_eye")
+        authored(sculpted_blob(
+            f"eyePupil{side}", (0, 0.002, -0.061), (0.038, 0.068, 0.010), pupil,
+            eye_root, asymmetry=asymmetry, segments=26, rings=18,
+        ), "pupil", "glossy_eye")
+        authored(uv_sphere(
+            f"eyeSpark{side}", (-0.034, 0.047, -0.074), (0.024, 0.030, 0.007),
+            catchlight, eye_root, segments=18, rings=10,
+        ), "catchlight_primary", "catchlight")
+        authored(uv_sphere(
+            f"eyeSpark{side}2", (0.032, -0.045, -0.073), (0.010, 0.014, 0.005),
+            catchlight, eye_root, segments=14, rings=8,
+        ), "catchlight_secondary", "catchlight")
+    authored(curve(
+        "browL", [(-0.10, -0.008, 0), (0, 0.025, -0.003), (0.10, 0, 0)],
+        0.018, spot, model, (-0.255, 2.345, -0.636), "soft_fur_spot",
+    ), "brow", "soft_fur_spot")
+    authored(curve(
+        "browR", [(-0.10, 0, 0), (0, 0.025, -0.003), (0.10, -0.008, 0)],
+        0.018, spot, model, (0.255, 2.345, -0.636), "soft_fur_spot",
+    ), "brow", "soft_fur_spot")
+
+    # Broad drooping ears plus short horns are the species read from every
+    # angle.  The inner-ear plates are children, so frustration ear flicks do
+    # not leave the coloured leather behind.
+    for side, x, lean, asymmetry in (
+        ("L", -0.790, -0.27, 0.22),
+        ("R", 0.790, 0.25, -0.20),
+    ):
+        ear = authored(sculpted_blob(
+            f"ear{side}", (x, 2.30, 0.010), (0.39, 0.205, 0.165),
+            spot if side == "L" else milk, model, pear=-0.28,
+            boxiness=0.10, asymmetry=asymmetry, segments=38, rings=24,
+        ), "outer_ear", "soft_fur_spot" if side == "L" else "soft_fur")
+        ear.rotation_euler[1] = lean
+        authored(irregular_patch(
+            f"earInner{side}", (0, 0, -0.83), (0.72, 0.62, 0.035),
+            strawberry, ear, seed=2.6 if side == "L" else 4.1,
+            points=24, wobble_strength=0.46,
+        ), "inner_ear", "soft_skin")
+    for side, x, lean in (("L", -0.43, -0.17), ("R", 0.43, 0.16)):
+        horn = authored(soft_cone(
+            f"horn{side}", (x, 2.56, 0.015), 0.145, 0.47,
+            (0.90, 1.0, 0.78), horn_mat, model, tip_ratio=0.28,
+        ), "horn", "keratin")
+        horn.rotation_euler[1] = lean
+        authored(torus(
+            f"hornRing{side}", (x, 2.405, 0.015), 0.128, 0.025,
+            (0.90, 1.0, 0.78), hoof_mat, model,
+        ), "horn_base_ring", "keratin")
+
+    # Irregular markings wrap all four readable quadrants instead of serving
+    # only as frontal decals.  Side plates rotate into the YZ tangent plane.
+    front_markings = (
+        ("spotForehead", (-0.36, 2.27, -0.646), (0.235, 0.235, 0.020), 0.7),
+        ("spotChest", (-0.47, 1.25, -0.676), (0.255, 0.340, 0.022), 1.9),
+    )
+    for name, location, scale, seed in front_markings:
+        authored(irregular_patch(
+            name, location, scale, spot, model, seed=seed, points=30,
+            wobble_strength=0.70,
+        ), "coat_marking", "soft_fur_spot")
+    for name, location, scale, seed, angle in (
+        ("spotSideL", (-0.874, 1.10, 0.08), (0.31, 0.43, 0.022), 3.2, math.pi / 2),
+        ("spotSideR", (0.874, 1.36, -0.02), (0.27, 0.36, 0.022), 4.4, math.pi / 2),
+        ("spotHaunchR", (0.845, 0.62, 0.22), (0.24, 0.29, 0.020), 5.5, math.pi / 2),
+    ):
+        marking = authored(irregular_patch(
+            name, location, scale, spot, model, seed=seed, points=30,
+            wobble_strength=0.72,
+        ), "coat_marking", "soft_fur_spot")
+        marking.rotation_euler[2] = angle
+    for name, location, scale, seed in (
+        ("spotBackL", (-0.46, 1.31, 0.690), (0.33, 0.45, 0.022), 6.4),
+        ("spotBackR", (0.50, 0.88, 0.695), (0.29, 0.40, 0.022), 7.7),
+        ("spotNape", (0.10, 1.70, 0.575), (0.22, 0.25, 0.020), 8.8),
+    ):
+        authored(irregular_patch(
+            name, location, scale, spot, model, seed=seed, points=30,
+            wobble_strength=0.70,
+        ), "coat_marking", "soft_fur_spot")
+
+    # Forelegs hang on the front cushion and carry child hoof caps, preserving
+    # the layered construction when the runtime rotates an arm independently.
+    for side, x, asymmetry in (("L", -0.49, 0.22), ("R", 0.49, -0.18)):
+        arm = authored(sculpted_blob(
+            f"arm{side}", (x, 1.35, -0.625), (0.17, 0.30, 0.115), milk,
+            model, pear=0.28, asymmetry=asymmetry,
+            bottom_flatten=0.32, segments=32, rings=20,
+        ), "foreleg", "soft_fur")
+        authored(sculpted_blob(
+            f"handHoof{side}", (0, -0.72, -0.80), (0.76, 0.25, 0.22),
+            hoof_mat, arm, boxiness=0.18, asymmetry=asymmetry,
+            bottom_flatten=0.48, segments=22, rings=14,
+        ), "fore_hoof", "keratin")
+        authored(curve(
+            f"handHoofSplit{side}", [(0, -0.08, 0), (0, 0.06, 0)],
+            0.022, pupil, arm, (0, -0.76, -1.04), "eye_dark",
+        ), "hoof_split", "eye_dark")
+
+    # Four grounded hoof reads establish calf anatomy in profile and rear view.
+    for side, x, asymmetry in (("L", -0.51, 0.20), ("R", 0.51, -0.17)):
+        authored(sculpted_blob(
+            f"foot{side}", (x, 0.18, -0.315), (0.29, 0.17, 0.34), milk_shadow,
+            model, pear=-0.12, boxiness=0.16, asymmetry=asymmetry,
+            bottom_flatten=0.64, segments=32, rings=20,
+        ), "front_foot", "soft_fur_shadow")
+        authored(sculpted_blob(
+            f"hoof{side}", (x, 0.115, -0.605), (0.245, 0.105, 0.075), hoof_mat,
+            model, boxiness=0.26, asymmetry=asymmetry,
+            bottom_flatten=0.72, segments=28, rings=18,
+        ), "front_hoof", "keratin")
+        authored(curve(
+            f"hoofSplit{side}", [(0, -0.055, 0), (0, 0.055, 0)],
+            0.012, pupil, model, (x, 0.115, -0.681), "eye_dark",
+        ), "hoof_split", "eye_dark")
+        authored(sculpted_blob(
+            f"rearHoof{side}", (x * 0.88, 0.14, 0.470), (0.23, 0.11, 0.13),
+            hoof_mat, model, boxiness=0.24, asymmetry=-asymmetry,
+            bottom_flatten=0.70, segments=26, rings=16,
+        ), "rear_hoof", "keratin")
+
+    # The tail exits the rump through a visible socket and arcs away from the
+    # body so its silhouette survives rear, side and three-quarter views.
+    authored(sculpted_blob(
+        "tailBase", (0.635, 0.91, 0.600), (0.14, 0.16, 0.11), milk_shadow,
+        model, pear=-0.12, asymmetry=0.18, segments=24, rings=16,
+    ), "tail_socket", "soft_fur_shadow")
+    tail_pivot = empty("tailPivot", model, (0.65, 0.93, 0.61))
+    tail_pivot["part"] = "tail_root"
+    authored(curve(
+        "tail", [(0, 0, 0), (0.23, 0.04, 0.12), (0.37, 0.25, 0.20), (0.31, 0.43, 0.26)],
+        0.052, milk_shadow, tail_pivot, role="soft_fur_shadow",
+    ), "tail_cord", "soft_fur_shadow")
+    authored(sculpted_blob(
+        "tailTuft", (0.31, 0.46, 0.27), (0.145, 0.20, 0.13), spot,
+        tail_pivot, pear=-0.20, asymmetry=0.25, segments=28, rings=18,
+    ), "tail_tuft", "soft_fur_spot")
     return model
 
 
 def build_goat() -> bpy.types.Object:
-    goat = material("Mofujii Wool", PALETTE["goat"], roughness=0.82, subsurface=0.055, coat=0.02)
-    light = material("Mofujii Beard", PALETTE["goat_light"], roughness=0.86, subsurface=0.065, coat=0.015)
-    horn = material("Mofujii Horn", PALETTE["horn"], roughness=0.62, subsurface=0.02, coat=0.08)
-    pink = material("Mofujii Ear", "#ef9a87", roughness=0.65, subsurface=0.09, coat=0.025)
-    ink = material("Mofujii Ink", PALETTE["eye"], roughness=0.4, subsurface=0.0, coat=0.15)
-    wood = material("Mofujii Cane", PALETTE["wood"], roughness=0.58, subsurface=0.0, coat=0.10)
+    # Mofujii shares the warm, tactile PBR band used by Komugi and Mochiushi,
+    # but reads as an elderly goat from every view: a high rounded back, long
+    # layered beard, white brows, segmented horns, cloven hooves and a cane.
+    # Twelve reused surfaces keep material count and draw-call pressure under
+    # control while retaining distinct wool, keratin, eye, skin and wood reads.
+    wool = tune_character_surface(material(
+        "Mofujii Wool - Toasted Oat", "#dfbf98", roughness=0.80,
+        subsurface=0.060, coat=0.018, specular=0.29,
+    ), sheen=0.11, sheen_roughness=0.69)
+    wool_shadow = tune_character_surface(material(
+        "Mofujii Wool - Warm Shadow", "#cda77f", roughness=0.83,
+        subsurface=0.050, coat=0.014, specular=0.27,
+    ), sheen=0.09, sheen_roughness=0.72)
+    ivory = tune_character_surface(material(
+        "Mofujii Wool - Elder Ivory", "#fff0d5", roughness=0.82,
+        subsurface=0.075, coat=0.014, specular=0.28,
+    ), sheen=0.13, sheen_roughness=0.74)
+    ear_skin = tune_character_surface(material(
+        "Mofujii Skin - Ear Rose", "#e99584", roughness=0.60,
+        subsurface=0.105, coat=0.035, specular=0.33,
+    ), sheen=0.035, sheen_roughness=0.55)
+    horn_mat = tune_character_surface(material(
+        "Mofujii Horn - Aged Keratin", "#8b735f", roughness=0.48,
+        subsurface=0.018, coat=0.14, specular=0.40,
+    ), sheen=0.012, sheen_roughness=0.45, ior=1.51)
+    hoof_mat = tune_character_surface(material(
+        "Mofujii Hoof - Dark Keratin", "#5a463c", roughness=0.50,
+        subsurface=0.012, coat=0.12, specular=0.38,
+    ), sheen=0.008, sheen_roughness=0.46, ior=1.51)
+    eye_rim = tune_character_surface(material(
+        "Mofujii Eye - Cocoa Rim", "#3b2d29", roughness=0.23,
+        subsurface=0.0, coat=0.32, specular=0.49,
+    ), sheen=0.0, ior=1.49)
+    iris = tune_character_surface(material(
+        "Mofujii Eye - Tea Amber", "#a86838", roughness=0.19,
+        subsurface=0.0, coat=0.38, specular=0.52,
+    ), sheen=0.0, ior=1.49)
+    pupil = tune_character_surface(material(
+        "Mofujii Eye - Deep Pupil", "#171416", roughness=0.13,
+        subsurface=0.0, coat=0.43, specular=0.55,
+    ), sheen=0.0, ior=1.50)
+    catchlight = material(
+        "Mofujii Eye - Catchlight", "#fffef8", roughness=0.09,
+        subsurface=0.0, coat=0.48, specular=0.56,
+    )
+    nose_mat = tune_character_surface(material(
+        "Mofujii Nose - Mulberry Leather", "#7e4a45", roughness=0.34,
+        subsurface=0.050, coat=0.18, specular=0.42,
+    ), sheen=0.012, sheen_roughness=0.42, ior=1.47)
+    wood = material(
+        "Mofujii Cane - Chestnut Wood", "#81543a", roughness=0.47,
+        subsurface=0.0, coat=0.15, specular=0.38,
+    )
+
+    def authored(obj, part: str, material_role: str) -> bpy.types.Object:
+        obj["part"] = part
+        obj["material_role"] = material_role
+        return obj
 
     model = empty("model")
     model["asset"] = "mofujii"
-    sculpted_blob(
-        "body", (0, 1.10, 0.035), (1.29, 1.14, 0.93), goat, model,
-        pear=0.58, asymmetry=0.42, cheek_bulge=0.05, bottom_flatten=0.5,
-        segments=52, rings=36,
+    model["design_version"] = "mofujii-hero-2"
+    model["design_notes"] = "eight-direction elder goat; layered wool, face, horns, hooves, tail and cane"
+    model["units"] = "meters"
+
+    # The torso is a compact throwable bean with a visibly higher rump and a
+    # tucked head.  Overlapping transition masses prevent a neck seam during
+    # squash, grab and landing poses while preserving Mofujii's rounded back.
+    authored(sculpted_blob(
+        "body", (0, 1.00, 0.075), (0.96, 1.00, 0.73), wool, model,
+        pear=0.62, boxiness=0.12, asymmetry=0.36, cheek_bulge=0.05,
+        bottom_flatten=0.52, segments=54, rings=38,
+    ), "primary_body", "soft_wool")
+    authored(sculpted_blob(
+        "backHump", (0.00, 1.45, 0.080), (0.72, 0.62, 0.48), wool,
+        model, pear=0.34, boxiness=0.08, asymmetry=-0.22,
+        bottom_flatten=0.10, segments=40, rings=28,
+    ), "rounded_back", "soft_wool")
+    authored(sculpted_blob(
+        "headBlend", (0.0, 1.61, -0.005), (0.67, 0.48, 0.56), wool,
+        model, pear=0.30, boxiness=0.07, asymmetry=0.14,
+        bottom_flatten=0.12, segments=38, rings=26,
+    ), "neck_transition", "soft_wool")
+    authored(sculpted_blob(
+        "head", (-0.010, 2.05, -0.045), (0.79, 0.68, 0.63), wool, model,
+        pear=0.12, boxiness=0.18, asymmetry=-0.20, crown_dip=0.030,
+        cheek_bulge=0.12, bottom_flatten=0.16, segments=56, rings=38,
+    ), "primary_head", "soft_wool")
+
+    # Broad low-frequency wool clumps extend the side and rear silhouettes.
+    # They are intentionally few and large: readable hair flow without a forest
+    # of static fragments or an excessive primitive count.
+    rear_wool_specs = (
+        ("napeRuffL", (-0.36, 1.72, 0.485), (0.30, 0.30, 0.15), ivory, 0.22),
+        ("napeRuffR", (0.34, 1.69, 0.505), (0.31, 0.29, 0.15), ivory, -0.20),
+        ("sideTuftL", (-0.84, 1.22, 0.155), (0.22, 0.30, 0.17), wool_shadow, 0.28),
+        ("sideTuftR", (0.84, 1.31, 0.115), (0.22, 0.28, 0.17), wool_shadow, -0.25),
     )
-    sculpted_blob("head", (-0.015, 2.03, -0.12), (0.91, 0.70, 0.71), goat, model, pear=0.16, boxiness=0.08, asymmetry=-0.28, cheek_bulge=0.11, segments=44, rings=30)
-    sculpted_blob("headBlend", (0.0, 1.70, -0.035), (0.86, 0.60, 0.68), goat, model, pear=0.32, asymmetry=0.16, segments=34, rings=22)
-    beard = empty("beard", model)
-    beard_specs = ((-0.35, 1.71, 0.39), (0, 1.69, 0.43), (0.35, 1.71, 0.39), (-0.23, 1.39, 0.405), (0.23, 1.39, 0.405), (0.0, 1.105, 0.35))
-    for index, (x, y, size) in enumerate(beard_specs):
-        sculpted_blob(
-            f"beardPuff{index}", (x, y, -0.89 - (0.008 if index % 2 else 0)),
-            (size, size * (0.88 if index < 3 else 0.93), 0.12), light, beard,
-            pear=0.16 + index * 0.025, asymmetry=(0.34 if index % 2 == 0 else -0.28),
-            bottom_flatten=0.08, segments=34, rings=22,
-        )
-    for side, center in (("L", -0.32), ("R", 0.32)):
-        for index, offset in enumerate((-0.13, 0.0, 0.13)):
-            sculpted_blob(
-                f"browPuff{side}{index}",
-                (center + offset, 2.30 + (index % 2) * 0.025, -0.742),
-                (0.145, 0.108, 0.078), light, model,
-                asymmetry=(0.22 if side == "L" else -0.20) + index * 0.03,
-                segments=26, rings=16,
-            )
-    sculpted_blob("eyeL", (-0.27, 2.095, -0.835), (0.084, 0.058, 0.031), ink, model, asymmetry=0.12, segments=24, rings=14)
-    sculpted_blob("eyeR", (0.27, 2.095, -0.835), (0.084, 0.058, 0.031), ink, model, asymmetry=-0.12, segments=24, rings=14)
-    uv_sphere("goatEyeSparkL", (-0.295,2.115,-0.861),(0.018,0.021,0.009),material("Mofujii Eye Spark","#fffdf7",roughness=0.34),model,segments=16,rings=10)
-    uv_sphere("goatEyeSparkR", (0.245,2.115,-0.861),(0.018,0.021,0.009),material("Mofujii Eye Spark","#fffdf7",roughness=0.34),model,segments=16,rings=10)
-    brow_l = rounded_cube("browL", (-0.30, 2.235, -0.842), (0.030, 0.10, 0.020), ink, model, bevel=0.42)
-    brow_r = rounded_cube("browR", (0.30, 2.235, -0.842), (0.030, 0.10, 0.020), ink, model, bevel=0.42)
-    brow_l.rotation_euler[1] = -0.35
-    brow_r.rotation_euler[1] = 0.35
-    sculpted_blob("nose", (0, 1.93, -0.857), (0.095, 0.055, 0.038), ink, model, asymmetry=0.12, segments=26, rings=16)
-    curve("mouthL", [(0,0,0),(-0.05,-0.035,0),(-0.11,0.005,0)],0.014,ink,model,(-0.006,1.845,-0.872))
-    curve("mouthR", [(0,0,0),(0.05,-0.035,0),(0.11,0.005,0)],0.014,ink,model,(0.006,1.845,-0.872))
-    pout = curve("pout",[(-0.12,0,0),(0,0.065,0),(0.12,0,0)],0.022,ink,model,(0,1.80,-0.882))
+    for name, location, scale, item_material, asymmetry in rear_wool_specs:
+        authored(sculpted_blob(
+            name, location, scale, item_material, model, pear=-0.14,
+            asymmetry=asymmetry, segments=26, rings=16,
+        ), "wool_flow_clump", "elder_wool" if item_material == ivory else "soft_wool_shadow")
+
+    # A real muzzle bridge and nasal plane replace the former face decals.
+    authored(sculpted_blob(
+        "muzzle", (0, 1.87, -0.585), (0.37, 0.29, 0.145), ivory, model,
+        pear=0.10, boxiness=0.14, asymmetry=0.08, cheek_bulge=0.10,
+        segments=40, rings=26,
+    ), "muzzle_cushion", "elder_wool")
+    authored(sculpted_blob(
+        "nose", (0, 1.915, -0.735), (0.120, 0.072, 0.032), nose_mat,
+        model, boxiness=0.18, asymmetry=0.11, segments=28, rings=18,
+    ), "nose_plane", "moist_glass")
+    for side, x, asymmetry in (("L", -0.048, 0.12), ("R", 0.048, -0.12)):
+        authored(sculpted_blob(
+            f"nostril{side}", (x, 1.918, -0.765), (0.019, 0.014, 0.007),
+            pupil, model, asymmetry=asymmetry, segments=16, rings=10,
+        ), "nostril", "eye_glass")
+    authored(curve(
+        "mouthL", [(0, 0, 0), (-0.052, -0.034, 0), (-0.118, 0.006, 0)],
+        0.013, pupil, model, (-0.004, 1.785, -0.735), "eye_dark",
+    ), "mouth_line", "eye_dark")
+    authored(curve(
+        "mouthR", [(0, 0, 0), (0.052, -0.034, 0), (0.118, 0.006, 0)],
+        0.013, pupil, model, (0.004, 1.785, -0.735), "eye_dark",
+    ), "mouth_line", "eye_dark")
+    pout = authored(curve(
+        "pout", [(-0.13, 0, 0), (0, 0.060, 0), (0.13, 0, 0)],
+        0.021, pupil, model, (0, 1.755, -0.746), "eye_dark",
+    ), "expression_pout", "eye_dark")
     pout.hide_render = True
-    for side, x in (("L",-0.31),("R",0.31)):
-        direction = -1 if side == "L" else 1
-        curve(
-            f"wrinkle{side}", [(0,0,0),(direction*0.08,0.035,0),(direction*0.16,0.015,0)],
-            0.010, horn, model, (x,2.43,-0.77),
-        )
-    horn_l = soft_cone("hornL", (-0.43, 2.65, 0.02), 0.135, 0.38, (1, 1, 1), horn, model, tip_ratio=0.72)
-    horn_r = soft_cone("hornR", (0.43, 2.65, 0.02), 0.135, 0.38, (1, 1, 1), horn, model, tip_ratio=0.72)
-    horn_l.rotation_euler[1] = -0.10
-    horn_r.rotation_euler[1] = 0.10
-    horn_upper_l = soft_cone("hornUpperL", (-0.40, 2.86, 0.02), 0.105, 0.24, (1,1,1), horn, model, tip_ratio=0.28)
-    horn_upper_r = soft_cone("hornUpperR", (0.40, 2.86, 0.02), 0.105, 0.24, (1,1,1), horn, model, tip_ratio=0.28)
-    horn_upper_l.rotation_euler[1] = 0.16
-    horn_upper_r.rotation_euler[1] = -0.16
-    for side, x in (("L", -0.43), ("R", 0.43)):
-        torus(f"hornBand{side}0", (x, 2.58, 0.02), 0.132, 0.018, (1,1,1), material("Mofujii Horn Bands", "#9a7d6a"), model)
-        torus(f"hornBand{side}1", (x, 2.70, 0.02), 0.12, 0.016, (1,1,1), material("Mofujii Horn Bands", "#9a7d6a"), model)
-        sculpted_blob(
-            f"hornTip{side}",
-            (x + (0.025 if side == "L" else -0.025), 2.985, 0.02),
-            (0.058, 0.052, 0.062), horn, model,
-            pear=-0.20, asymmetry=(0.18 if side == "L" else -0.18), segments=24, rings=16,
-        )
-    ear_l = sculpted_blob("earL", (-0.88, 2.17, -0.055), (0.44, 0.215, 0.185), goat, model, pear=-0.30, asymmetry=0.35, segments=36, rings=24)
-    ear_r = sculpted_blob("earR", (0.88, 2.17, -0.055), (0.44, 0.215, 0.185), goat, model, pear=-0.30, asymmetry=-0.30, segments=36, rings=24)
-    ear_l.rotation_euler[1] = 0.28
-    ear_r.rotation_euler[1] = -0.28
-    irregular_patch("earInnerL", (-0.91, 2.16, -0.225), (0.29, 0.09, 0.032), pink, model, seed=1.4, points=18).rotation_euler[1] = 0.28
-    irregular_patch("earInnerR", (0.91, 2.16, -0.225), (0.29, 0.09, 0.032), pink, model, seed=3.7, points=18).rotation_euler[1] = -0.28
-    sculpted_blob("armL", (-0.86, 1.12, -0.58), (0.165, 0.44, 0.135), goat, model, pear=0.36, asymmetry=0.32, segments=30, rings=20)
-    sculpted_blob("armR", (0.74, 1.44, -0.675), (0.185, 0.26, 0.145), goat, model, pear=0.26, asymmetry=-0.26, segments=30, rings=20)
-    sculpted_blob("canePaw", (0.88, 1.45, -0.65), (0.19, 0.17, 0.15), goat, model, pear=0.12, asymmetry=-0.22, segments=28, rings=18)
-    for index, offset in enumerate((-0.055, 0.0, 0.055)):
-        sculpted_blob(f"caneFinger{index}", (0.91 + offset, 1.48, -0.755), (0.043,0.065,0.035), goat, model, asymmetry=(-0.18 + index * 0.16), segments=20, rings=12)
-    sculpted_blob("footL", (-0.57, 0.13, -0.64), (0.22, 0.088, 0.18), goat, model, asymmetry=0.28, bottom_flatten=0.56, segments=28, rings=18)
-    sculpted_blob("footR", (0.57, 0.13, -0.64), (0.22, 0.088, 0.18), goat, model, asymmetry=-0.24, bottom_flatten=0.56, segments=28, rings=18)
-    cane = curve("cane", [(0, 0, 0), (0, 1.58, 0), (0.12, 1.78, 0), (0.3, 1.72, 0)], 0.055, wood, model, (0.92, 0.18, -0.48))
+
+    # Each eye is one animation unit with rim, warm iris, pupil and two nested
+    # catchlights.  Heavy white brows overlap the upper lid for an adorably
+    # stern, elderly expression without flattening the eyeball itself.
+    for side, x, asymmetry in (("L", -0.245, 0.10), ("R", 0.245, -0.10)):
+        eye_root = empty(f"eye{side}", model, (x, 2.13, -0.625))
+        eye_root["part"] = "eye_unit"
+        authored(sculpted_blob(
+            f"eyeRim{side}", (0, 0, 0), (0.110, 0.140, 0.039), eye_rim,
+            eye_root, asymmetry=asymmetry, segments=34, rings=22,
+        ), "eye_rim", "eye_glass")
+        authored(sculpted_blob(
+            f"eyeIris{side}", (0, -0.006, -0.042), (0.072, 0.096, 0.016),
+            iris, eye_root, asymmetry=-asymmetry, segments=30, rings=20,
+        ), "iris", "eye_glass")
+        authored(sculpted_blob(
+            f"eyePupil{side}", (0, 0.002, -0.059), (0.037, 0.065, 0.010),
+            pupil, eye_root, asymmetry=asymmetry, segments=24, rings=16,
+        ), "pupil", "eye_glass")
+        authored(uv_sphere(
+            f"eyeSpark{side}", (-0.033, 0.044, -0.071), (0.023, 0.029, 0.007),
+            catchlight, eye_root, segments=18, rings=10,
+        ), "catchlight_primary", "eye_glass")
+        authored(uv_sphere(
+            f"eyeSpark{side}2", (0.031, -0.043, -0.070), (0.010, 0.013, 0.005),
+            catchlight, eye_root, segments=14, rings=8,
+        ), "catchlight_secondary", "eye_glass")
+
+        brow_root = empty(f"brow{side}", model, (x, 2.355, -0.590))
+        brow_root["part"] = "elder_brow_unit"
+        brow_root.rotation_euler[1] = -0.18 if side == "L" else 0.18
+        for index, offset in enumerate((-0.070, 0.070)):
+            authored(sculpted_blob(
+                f"browPuff{side}{index}", (offset, index * 0.012, 0),
+                (0.120, 0.090, 0.065), ivory, brow_root,
+                pear=-0.12, asymmetry=(0.22 if side == "L" else -0.20),
+                segments=24, rings=14,
+            ), "white_brow_tuft", "elder_wool")
+
+    # Long horizontal ears and backward-sweeping segmented horns provide the
+    # species read in profile and from behind.  Inner-ear leather is parented to
+    # each ear so the runtime's ear flick never separates the layers.
+    for side, x, lean, asymmetry in (
+        ("L", -0.775, -0.24, 0.24),
+        ("R", 0.775, 0.23, -0.22),
+    ):
+        ear = authored(sculpted_blob(
+            f"ear{side}", (x, 2.27, 0.015), (0.39, 0.205, 0.165), wool,
+            model, pear=-0.30, boxiness=0.08, asymmetry=asymmetry,
+            segments=38, rings=24,
+        ), "outer_ear", "soft_wool")
+        ear.rotation_euler[1] = lean
+        authored(irregular_patch(
+            f"earInner{side}", (0, 0, -0.82), (0.70, 0.60, 0.034),
+            ear_skin, ear, seed=1.7 if side == "L" else 4.2,
+            points=22, wobble_strength=0.44,
+        ), "inner_ear", "soft_skin")
+
+    for side, x, lean in (("L", -0.425, -0.13), ("R", 0.425, 0.13)):
+        horn_root = authored(soft_cone(
+            f"horn{side}", (x, 2.56, 0.080), 0.145, 0.36,
+            (0.94, 1.0, 0.84), horn_mat, model, tip_ratio=0.68,
+        ), "horn_lower", "keratin")
+        horn_root.rotation_euler[1] = lean
+        horn_root.rotation_euler[0] = 0.10
+        authored(soft_cone(
+            f"hornUpper{side}", ((0.018 if side == "L" else -0.018), 0.285, 0.045),
+            0.112, 0.31, (0.94, 1.0, 0.84), horn_mat, horn_root,
+            tip_ratio=0.14,
+        ), "horn_tip", "keratin")
+        for index, local_y, radius in ((0, -0.090, 0.139), (1, 0.075, 0.126)):
+            authored(torus(
+                f"hornBand{side}{index}", (0, local_y, 0), radius, 0.019,
+                (0.94, 1.0, 0.84), hoof_mat, horn_root,
+            ), "horn_growth_ring", "dark_keratin")
+
+    # The beard is one animation root with six broad, tapering clumps.  Their
+    # staggered depth and asymmetry keep the cascade dimensional in profile,
+    # while the pointed final tuft remains readable at game distance.
+    beard = empty("beard", model)
+    beard["part"] = "beard_unit"
+    beard_specs = (
+        ("beardPuff0", (-0.225, 1.73, -0.690), (0.30, 0.27, 0.13), 0.26),
+        ("beardPuff1", (0.225, 1.72, -0.700), (0.30, 0.28, 0.13), -0.24),
+        ("beardPuff2", (-0.145, 1.47, -0.720), (0.27, 0.31, 0.13), 0.28),
+        ("beardPuff3", (0.145, 1.45, -0.728), (0.27, 0.32, 0.13), -0.25),
+        ("beardPuff4", (0.000, 1.18, -0.735), (0.29, 0.36, 0.12), 0.20),
+        ("beardPuff5", (0.025, 0.925, -0.725), (0.19, 0.31, 0.10), -0.18),
+    )
+    for name, location, scale, asymmetry in beard_specs:
+        authored(sculpted_blob(
+            name, location, scale, ivory, beard, pear=-0.20,
+            asymmetry=asymmetry, bottom_flatten=0.05,
+            segments=30, rings=20,
+        ), "beard_clump", "elder_wool")
+
+    # Front legs overlap the body cushion, and four actual keratin contacts
+    # make the anatomy read from front, side and rear instead of floating.
+    authored(sculpted_blob(
+        "armL", (-0.625, 1.26, -0.590), (0.165, 0.31, 0.120), wool, model,
+        pear=0.28, asymmetry=0.25, bottom_flatten=0.28,
+        segments=30, rings=18,
+    ), "foreleg_relaxed", "soft_wool")
+    authored(sculpted_blob(
+        "armR", (0.625, 1.38, -0.635), (0.175, 0.29, 0.125), wool, model,
+        pear=0.24, asymmetry=-0.23, bottom_flatten=0.26,
+        segments=30, rings=18,
+    ), "foreleg_cane", "soft_wool")
+    authored(sculpted_blob(
+        "canePaw", (0.785, 1.43, -0.765), (0.180, 0.155, 0.115), wool,
+        model, pear=0.10, asymmetry=-0.20, segments=26, rings=16,
+    ), "cane_grip_paw", "soft_wool")
+
+    for side, x, asymmetry in (("L", -0.46, 0.21), ("R", 0.46, -0.19)):
+        authored(sculpted_blob(
+            f"foot{side}", (x, 0.18, -0.315), (0.27, 0.17, 0.31),
+            wool_shadow, model, pear=-0.12, boxiness=0.15,
+            asymmetry=asymmetry, bottom_flatten=0.64,
+            segments=30, rings=18,
+        ), "front_foot", "soft_wool_shadow")
+        authored(sculpted_blob(
+            f"hoof{side}", (x, 0.110, -0.585), (0.225, 0.100, 0.075),
+            hoof_mat, model, boxiness=0.26, asymmetry=asymmetry,
+            bottom_flatten=0.74, segments=26, rings=16,
+        ), "front_hoof", "dark_keratin")
+        authored(curve(
+            f"hoofSplit{side}", [(0, -0.050, 0), (0, 0.052, 0)],
+            0.012, pupil, model, (x, 0.110, -0.662), "eye_dark",
+        ), "hoof_split", "eye_dark")
+        authored(sculpted_blob(
+            f"rearHoof{side}", (x * 0.84, 0.125, 0.465),
+            (0.205, 0.100, 0.125), hoof_mat, model, boxiness=0.24,
+            asymmetry=-asymmetry, bottom_flatten=0.72,
+            segments=24, rings=14,
+        ), "rear_hoof", "dark_keratin")
+
+    # A short raised tail balances the cane in side/rear silhouettes.  The root
+    # remains independently animatable for future grab and impact reactions.
+    authored(sculpted_blob(
+        "tailBase", (-0.565, 0.94, 0.585), (0.135, 0.155, 0.110),
+        wool_shadow, model, pear=-0.12, asymmetry=-0.18,
+        segments=22, rings=14,
+    ), "tail_socket", "soft_wool_shadow")
+    tail_pivot = empty("tailPivot", model, (-0.58, 0.97, 0.60))
+    tail_pivot["part"] = "tail_root"
+    authored(curve(
+        "tail", [(0, 0, 0), (-0.16, 0.07, 0.11), (-0.28, 0.22, 0.19)],
+        0.045, wool_shadow, tail_pivot, role="soft_wool_shadow",
+    ), "tail_cord", "soft_wool_shadow")
+    authored(sculpted_blob(
+        "tailTuft", (-0.31, 0.26, 0.22), (0.145, 0.18, 0.12), ivory,
+        tail_pivot, pear=-0.22, asymmetry=-0.25, segments=24, rings=16,
+    ), "tail_tuft", "elder_wool")
+
+    # The cane is a named animation root, with an uninterrupted bent wood shaft,
+    # a subtle contrasting grain, a grip collar and a dark ground ferrule.  It
+    # sits in front of the body so it remains legible at the default 3/4 camera.
+    cane = empty("cane", model, (0.94, 0.105, -0.825))
+    cane["part"] = "cane_unit"
     cane["interactive"] = "cane"
-    curve("goatRump", [(-0.12,0,0),(0,-0.05,0),(0.12,0,0)], 0.018, horn, model, (0,0.62,0.93))
+    authored(curve(
+        "caneShaft",
+        [(0, 0, 0), (0.012, 0.56, 0), (-0.010, 1.12, 0),
+         (0.025, 1.34, 0), (0.135, 1.51, 0), (0.310, 1.47, 0)],
+        0.055, wood, cane, role="wood",
+    ), "cane_wood", "wood")
+    authored(curve(
+        "caneGrain",
+        [(-0.012, 0.17, -0.054), (0.017, 0.58, -0.055),
+         (-0.018, 0.92, -0.054), (0.012, 1.23, -0.053)],
+        0.008, hoof_mat, cane, role="wood_grain",
+    ), "cane_grain", "dark_keratin")
+    authored(torus(
+        "caneGripCollar", (0.035, 1.335, 0), 0.059, 0.013,
+        (1, 1, 1), horn_mat, cane, role="keratin",
+    ), "grip_collar", "keratin")
+    authored(cylinder(
+        "caneFerrule", (0, 0.050, 0), 0.060, 0.100,
+        (1, 1, 1), hoof_mat, cane, role="keratin", vertices=24,
+    ), "ground_ferrule", "dark_keratin")
     return model
 
 
@@ -1206,7 +1826,12 @@ def generate_character(name: str, builder) -> None:
     reset_scene()
     root = builder()
     export_glb(f"{name}.glb", [root])
-    setup_preview()
+    if name == "komugi":
+        setup_preview(camera_location=(3.7, 6.7, 3.25), target=(0, 0, 1.52), ground_size=14.0)
+    elif name == "mochiushi":
+        setup_preview(camera_location=(4.1, 7.3, 3.25), target=(0, 0, 1.35), ground_size=14.0)
+    else:
+        setup_preview()
     save_and_render(name)
 
 

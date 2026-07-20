@@ -1,0 +1,25 @@
+{
+  "asset_id": "komugi_bakery",
+  "building": "hero",
+  "units": "meters",
+  "objects": 122,
+  "meshes": 121,
+  "vertices": 61219,
+  "triangles": 41926,
+  "materials": 12,
+  "bounds_min": [
+    -5.0,
+    -4.35,
+    0.0
+  ],
+  "bounds_max": [
+    5.37,
+    4.2,
+    7.14
+  ],
+  "glb_bytes": 2204868,
+  "semantic_meshes": 121,
+  "triangle_gate": 70000,
+  "material_gate": "8-12",
+  "status": "PASS"
+}

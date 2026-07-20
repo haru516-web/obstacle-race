@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { RESIDENT_CONFIG, bondLevel, createResidentProgress } from './progression.js';
 import './style.css';
 
@@ -74,6 +76,15 @@ renderer.shadowMap.autoUpdate = !compactViewport;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
+if (import.meta.env.DEV) globalThis.__muuDebug = { renderer, scene };
+
+// A soft studio environment gives authored PBR materials a readable response
+// without replacing the warm, illustrated outdoor key light below. This is
+// especially important for tiny brass, enamel, glass and eye highlights.
+const pmremGenerator = new THREE.PMREMGenerator(renderer);
+scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), .04).texture;
+scene.environmentIntensity = .66;
+pmremGenerator.dispose();
 
 const hemi = new THREE.HemisphereLight('#fff8e8', '#799a85', 2.25);
 scene.add(hemi);
@@ -186,7 +197,7 @@ const C = {
 };
 
 const mats = {};
-const blenderTemplates = { cat: null, cow: null, goat: null, town: null };
+const blenderTemplates = { cat: null, cow: null, goat: null, town: null, heroProps: null, bakery: null };
 const environmentMaterials = { windows: new Set(), glows: new Set() };
 const surfaceTextureCache = new Map();
 let feltBumpTexture = null;
@@ -519,15 +530,21 @@ function prepareBlenderVisual(visual) {
   visual.traverse(node => {
     if (!node.isMesh) return;
     const role = node.userData.role;
+    const materialRole = `${role || ''} ${node.userData.material_role || ''} ${node.material?.name || ''}`.toLowerCase();
+    const isGlass = role === 'glass' || /glass/.test(materialRole);
+    const isMetal = role === 'brass' || role === 'metal' || /brass|iron|metal|steel/.test(materialRole);
+    const isGlow = role === 'glow' || /glow|bulb|emission/.test(materialRole);
     const characterCaster = /^(body|head|leftEar|rightEar|earL|earR|hornL|hornR|footL|footR|tail)$/.test(node.name);
-    node.castShadow = role ? !['glass', 'glow', 'frame', 'trim', 'awning'].includes(role) : characterCaster;
-    node.receiveShadow = role !== 'glow';
+    node.castShadow = role || node.userData.material_role
+      ? !(isGlass || isGlow || ['frame', 'trim', 'awning'].includes(role))
+      : characterCaster;
+    node.receiveShadow = !isGlow;
     if (node.material) {
       node.material = node.material.clone();
       const authoredRoughness = node.material.roughness ?? .72;
-      if (role === 'glass') node.material.roughness = Math.min(.24, authoredRoughness);
-      else if (role === 'brass' || role === 'metal') node.material.roughness = Math.min(.42, authoredRoughness);
-      else if (role === 'glow') node.material.roughness = Math.min(.5, authoredRoughness);
+      if (isGlass) node.material.roughness = Math.min(.24, authoredRoughness);
+      else if (isMetal) node.material.roughness = Math.min(.42, authoredRoughness);
+      else if (isGlow) node.material.roughness = Math.min(.5, authoredRoughness);
       else node.material.roughness = Math.max(.68, authoredRoughness);
     }
   });
@@ -621,6 +638,7 @@ function hydrateCharacter(target, template, type) {
     const materials = sourceMaterials.map(source => {
       const materialName = `${source.name || ''} ${node.name || ''}`;
       const softSurface = !/ink|eye|spark|pupil|nose|mouth|brow|whisker|outline|cane|horn/i.test(materialName);
+      const glossyFeature = /eye|iris|pupil|spark|nose/i.test(materialName);
       const material = new THREE.MeshPhysicalMaterial({
         name: source.name,
         color: source.color?.clone() || new THREE.Color('#ffffff'),
@@ -628,10 +646,13 @@ function hydrateCharacter(target, template, type) {
         metalness: source.metalness ?? 0,
         emissive: source.emissive?.clone() || new THREE.Color('#000000'),
         emissiveIntensity: source.emissiveIntensity ?? 1,
-        sheen: softSurface ? .22 : 0,
-        sheenRoughness: .92,
-        sheenColor: softSurface ? new THREE.Color('#fff1dc') : new THREE.Color('#000000'),
-        clearcoat: softSurface ? .015 : 0,
+        sheen: softSurface ? Math.max(.22, source.sheen ?? 0) : source.sheen ?? 0,
+        sheenRoughness: source.sheenRoughness ?? .92,
+        sheenColor: source.sheenColor?.clone() || (softSurface ? new THREE.Color('#fff1dc') : new THREE.Color('#000000')),
+        clearcoat: softSurface ? Math.max(.015, source.clearcoat ?? 0) : Math.max(source.clearcoat ?? 0, glossyFeature ? .34 : 0),
+        clearcoatRoughness: source.clearcoatRoughness ?? (glossyFeature ? .16 : .32),
+        ior: source.ior ?? 1.48,
+        specularIntensity: source.specularIntensity ?? 1,
         bumpMap: softSurface ? createFeltBumpTexture() : null,
         bumpScale: softSurface ? .012 : 0,
       });
@@ -689,20 +710,44 @@ function hydrateCharacter(target, template, type) {
 
 function applyBlenderBuilding(group) {
   const spec = group?.userData?.buildingSpec;
-  if (!spec || !blenderTemplates.town || group.userData.blenderApplied) return false;
+  if (!spec || group.userData.blenderApplied) return false;
   const templateName = spec.variant === 'goal' ? 'building_goal' : `building_${spec.variant}`;
-  const source = blenderTemplates.town.getObjectByName(templateName);
+  const heroBakery = spec.variant === 'goal' && spec.themeId === 'bakery'
+    ? blenderTemplates.bakery?.getObjectByName('komugi_bakery')
+    : null;
+  const source = heroBakery || blenderTemplates.town?.getObjectByName(templateName);
   if (!source) return false;
   const building = source.clone(true);
   prepareBlenderVisual(building);
   building.position.set(0, 0, 0); building.rotation.set(0, 0, 0);
-  const baseWidth = source.userData.base_width || 4.6;
-  const baseHeight = source.userData.base_height || 5.5;
-  const baseDepth = source.userData.base_depth || 4.2;
-  building.scale.set(spec.w / baseWidth, spec.h / baseHeight, spec.d / baseDepth);
+  if (heroBakery) {
+    const bounds = new THREE.Box3().setFromObject(building);
+    const size = bounds.getSize(new THREE.Vector3());
+    const center = bounds.getCenter(new THREE.Vector3());
+    const scale = spec.w / Math.max(size.x, .001);
+    building.scale.setScalar(scale);
+    building.position.set(-center.x * scale, -bounds.min.y * scale, -center.z * scale);
+    if (group.userData.cameraBlocker) {
+      group.userData.cameraBlocker.halfX = size.x * scale * .5 + .38;
+      group.userData.cameraBlocker.halfZ = size.z * scale * .5 + .38;
+      group.userData.cameraBlocker.height = size.y * scale + .55;
+    }
+  } else {
+    const baseWidth = source.userData.base_width || 4.6;
+    const baseHeight = source.userData.base_height || 5.5;
+    const baseDepth = source.userData.base_depth || 4.2;
+    building.scale.set(spec.w / baseWidth, spec.h / baseHeight, spec.d / baseDepth);
+  }
   building.traverse(node => {
     if (!node.isMesh || !node.material) return;
     const role = node.userData.role;
+    const signature = `${node.name} ${node.material.name} ${node.userData.material_role || ''}`.toLowerCase();
+    if (heroBakery && /glass|window/.test(signature)) {
+      node.material.emissive = new THREE.Color('#ffd79b');
+      node.material.emissiveIntensity = 0;
+      environmentMaterials.windows.add(node.material);
+    }
+    if (heroBakery) return;
     if (role === 'wall') {
       node.material.color.set(spec.color);
       node.material.map = createSurfaceTexture('stucco');
@@ -722,6 +767,8 @@ function applyBlenderBuilding(group) {
     }
     if (role === 'wall' || role === 'roof') node.material.needsUpdate = true;
   });
+  shareMaterialsByName(building);
+  mergeStaticPropByMaterial(building, compactViewport);
   group.clear(); group.add(building); group.userData.blenderApplied = true;
   return true;
 }
@@ -746,6 +793,90 @@ function applyBlenderTownProp(group) {
     }
     else if (role === 'lantern' && spec.lantern) node.material.color.set(spec.lantern);
   });
+  shareMaterialsByName(prop);
+  mergeStaticPropByMaterial(prop, compactViewport);
+  group.clear(); group.add(prop); group.userData.blenderApplied = true;
+  return true;
+}
+
+function getHeroPropTemplate(assetId) {
+  if (!blenderTemplates.heroProps) return null;
+  const named = blenderTemplates.heroProps.getObjectByName(assetId);
+  if (named) return named;
+  let match = null;
+  blenderTemplates.heroProps.traverse(node => {
+    if (!match && node.userData.asset_id === assetId) match = node;
+  });
+  return match;
+}
+
+function shareMaterialsByName(root) {
+  const sharedMaterials = new Map();
+  root.traverse(node => {
+    if (!node.isMesh || Array.isArray(node.material)) return;
+    const key = node.material.name || node.material.uuid;
+    if (sharedMaterials.has(key)) node.material = sharedMaterials.get(key);
+    else sharedMaterials.set(key, node.material);
+  });
+  return sharedMaterials;
+}
+
+function mergeStaticPropByMaterial(root, omitMicroDetails = false) {
+  root.updateMatrixWorld(true);
+  const inverseRoot = new THREE.Matrix4().copy(root.matrixWorld).invert();
+  const buckets = new Map();
+  root.traverse(node => {
+    if (!node.isMesh || Array.isArray(node.material)) return;
+    const micro = node.userData.detail_tier === 'micro';
+    // Wheel spokes remain structural at every tier; paint chips, crumbs and
+    // similar sub-pixel story marks can disappear on compact displays.
+    if (omitMicroDetails && micro && !/spoke/i.test(node.name)) return;
+    const attributes = Object.keys(node.geometry.attributes).sort().join(',');
+    const key = `${node.material.uuid}|${attributes}|${node.geometry.index ? 'i' : 'n'}`;
+    if (!buckets.has(key)) buckets.set(key, { material: node.material, geometries: [] });
+    const localMatrix = new THREE.Matrix4().multiplyMatrices(inverseRoot, node.matrixWorld);
+    buckets.get(key).geometries.push(node.geometry.clone().applyMatrix4(localMatrix));
+  });
+  const optimized = new THREE.Group();
+  optimized.name = `${root.name}-runtime-merged`;
+  buckets.forEach(({ material, geometries }) => {
+    const geometry = geometries.length === 1 ? geometries[0] : mergeGeometries(geometries, false);
+    if (!geometry) return;
+    const merged = new THREE.Mesh(geometry, material);
+    merged.name = `merged-${material.name || 'material'}`;
+    merged.castShadow = !/glass|glow|bulb/i.test(material.name || '');
+    merged.receiveShadow = !/glow|bulb/i.test(material.name || '');
+    optimized.add(merged);
+  });
+  root.clear();
+  root.add(optimized);
+}
+
+function applyHeroProp(group) {
+  const spec = group?.userData?.heroProp;
+  if (!spec || group.userData.blenderApplied) return false;
+  const source = getHeroPropTemplate(spec.assetId);
+  if (!source) return false;
+  const prop = source.clone(true);
+  prop.name = `hero-${spec.assetId}`;
+  prop.position.set(0, 0, 0); prop.rotation.set(0, 0, 0); prop.scale.set(1, 1, 1);
+  prepareBlenderVisual(prop);
+  shareMaterialsByName(prop);
+  prop.traverse(node => {
+    if (!node.isMesh || !node.material) return;
+    const signature = `${node.name} ${node.material.name} ${node.userData.material_role || ''}`.toLowerCase();
+    if (/glow|bulb/.test(signature)) {
+      node.material.emissive = new THREE.Color(spec.glow || '#ffd285');
+      node.material.emissiveIntensity = .12;
+      environmentMaterials.glows.add(node.material);
+    }
+    if (/glass/.test(signature)) {
+      node.material.envMapIntensity = 1.15;
+      node.material.clearcoat = Math.max(node.material.clearcoat || 0, .22);
+      node.material.clearcoatRoughness = .28;
+    }
+  });
+  mergeStaticPropByMaterial(prop, compactViewport);
   group.clear(); group.add(prop); group.userData.blenderApplied = true;
   return true;
 }
@@ -1142,7 +1273,7 @@ function createBuilding({ x, z, w, h, d, color, roof, sign, side = 'left', varia
       mesh(geo.cube, mat(`awningRed-${theme.id}`, theme.accent), [xStripe, awningY, frontZ + .27], [.25, .2, .52], g);
     }
   }
-  g.userData.buildingSpec = { w, h, d, color, roof, accent: theme.accent, variant };
+  g.userData.buildingSpec = { w, h, d, color, roof, accent: theme.accent, variant, themeId: theme.id };
   const swappedAxes = side !== 'end';
   g.userData.cameraBlocker = {
     x, z, halfX: (swappedAxes ? d : w) * .5 + .28,
@@ -1276,6 +1407,21 @@ function createTownLandmark(name, x, z, rotation, scale, parent, theme) {
     [-.55,-.18,.18,.55].forEach((px, index) => mesh(geo.sphereLow, mat(`cartTreat-${index}`, index % 2 ? '#f4b55e' : '#ffe1a2'), [px, 1.42, -.38], [.14,.1,.08], group));
   }
   applyBlenderTownProp(group);
+  return group;
+}
+
+function createHeroProp(assetId, x, z, rotation, scale, parent, theme) {
+  const group = new THREE.Group();
+  group.position.set(x, 0, z);
+  group.rotation.y = rotation;
+  group.scale.setScalar(scale);
+  group.userData.heroProp = { assetId, glow: theme.id === 'festival' ? '#ffbd73' : '#ffdca0' };
+  parent.add(group);
+  if (assetId === 'story_streetlamp') {
+    group.userData.lightOffsetY = 2.37 * scale;
+    parent.userData.lightAnchors?.push(group);
+  }
+  applyHeroProp(group);
   return group;
 }
 
@@ -1802,12 +1948,33 @@ function createWorld(themeIndex = 0) {
       ]
     : [
         ['vending', -8.72, 12.1, Math.PI / 2, .78],
-        ['bicycle', 8.72, 8.2, -Math.PI / 2, .88],
         ['hydrant', -8.72, 1.0, Math.PI / 2, .82],
         ['street_clock', 8.72, -5.0, -Math.PI / 2, .84],
         ['bakery_cart', -8.72, -11.0, Math.PI / 2, .62],
       ];
   authoredStreetProps.forEach(([name, x, z, rotation, scale]) => createTownLandmark(name, x, z, rotation, scale, world, theme));
+
+  // Hero props are deliberately curated per district instead of stamped into
+  // every street. Each cluster tells one tiny resident-scale story and leaves
+  // enough visual breathing room for the route and grab/throw interactions.
+  const heroStoryProps = theme.id === 'canal'
+    ? [
+        ['canal_story_bench', 8.62, -13.65, -Math.PI / 2, .86],
+        ['story_streetlamp', 8.34, -2.25, -Math.PI / 2, .88],
+        ['neighborhood_mailbox', 8.68, 4.0, -Math.PI / 2, .86],
+      ]
+    : theme.id === 'festival'
+      ? [
+          ['bakery_delivery_bicycle', 8.7, 8.2, -Math.PI / 2, .94],
+          ['bakery_bread_crate', 8.12, 9.45, -Math.PI / 2, .92],
+          ['story_streetlamp', -8.38, -6.8, Math.PI / 2, .9],
+        ]
+      : [
+          ['bakery_delivery_bicycle', 8.7, 8.2, -Math.PI / 2, .94],
+          ['bakery_bread_crate', 8.12, 9.45, -Math.PI / 2, .92],
+          ['neighborhood_mailbox', -8.68, -2.2, Math.PI / 2, .86],
+        ];
+  heroStoryProps.forEach(([assetId, x, z, rotation, scale]) => createHeroProp(assetId, x, z, rotation, scale, world, theme));
   return { root: world, road: stageRoad, route, theme };
 }
 
@@ -2247,13 +2414,17 @@ async function loadProductionBlenderAssets() {
     gltfLoader.loadAsync(assetPath('komugi.glb')),
     gltfLoader.loadAsync(assetPath('mochiushi.glb')),
     gltfLoader.loadAsync(assetPath('mofujii.glb')),
-    gltfLoader.loadAsync(assetPath('town_kit.glb'))
+    gltfLoader.loadAsync(assetPath('town_kit.glb')),
+    gltfLoader.loadAsync(assetPath('hero_props.glb')),
+    gltfLoader.loadAsync(assetPath('komugi_bakery.glb'))
   ]);
   const getScene = index => results[index].status === 'fulfilled' ? results[index].value.scene : null;
   blenderTemplates.cat = getScene(0);
   blenderTemplates.cow = getScene(1);
   blenderTemplates.goat = getScene(2);
   blenderTemplates.town = getScene(3);
+  blenderTemplates.heroProps = getScene(4);
+  blenderTemplates.bakery = getScene(5);
   if (blenderTemplates.cat) hydrateCharacter(cat, blenderTemplates.cat, 'cat');
   if (blenderTemplates.cow) hydrateCharacter(introCow, blenderTemplates.cow, 'cow');
   if (blenderTemplates.goat) hydrateCharacter(introGoat, blenderTemplates.goat, 'goat');
@@ -2263,14 +2434,17 @@ async function loadProductionBlenderAssets() {
   });
   const buildings = [];
   const townProps = [];
+  const heroProps = [];
   scene.traverse(node => {
     if (node.userData.buildingSpec) buildings.push(node);
     if (node.userData.townProp) townProps.push(node);
+    if (node.userData.heroProp) heroProps.push(node);
   });
   if (blenderTemplates.town) {
     buildings.forEach(applyBlenderBuilding);
     townProps.forEach(applyBlenderTownProp);
   }
+  if (blenderTemplates.heroProps) heroProps.forEach(applyHeroProp);
   lastEnvironmentLightLevel = -1;
   setGhost(selectedType);
   residentWalkers.forEach(({ object }) => calmResident(object));
@@ -4047,7 +4221,39 @@ function updateCamera(dt) {
     }
     return position;
   };
+  const resolveTownLineOfSight = (position, target, padding = .62) => {
+    const blockers = worldRoot?.userData.cameraBlockers || [];
+    blockers.forEach(blocker => {
+      let enter = 0;
+      let exit = 1;
+      for (const axis of ['x', 'z']) {
+        const start = target[axis];
+        const delta = position[axis] - start;
+        const extent = axis === 'x' ? blocker.halfX : blocker.halfZ;
+        const center = blocker[axis];
+        const min = center - extent - .16;
+        const max = center + extent + .16;
+        if (Math.abs(delta) < .0001) {
+          if (start < min || start > max) { enter = 2; break; }
+          continue;
+        }
+        let near = (min - start) / delta;
+        let far = (max - start) / delta;
+        if (near > far) [near, far] = [far, near];
+        enter = Math.max(enter, near);
+        exit = Math.min(exit, far);
+      }
+      if (enter < 0 || enter > 1 || enter > exit) return;
+      const sightHeight = target.y + (position.y - target.y) * enter;
+      const clearance = blocker.height + padding;
+      if (sightHeight >= clearance) return;
+      const requiredHeight = target.y + (clearance - target.y) / Math.max(enter, .16);
+      position.y = Math.min(Math.max(position.y, requiredHeight), 26);
+    });
+    return position;
+  };
   resolveTownCameraCollision(desired);
+  resolveTownLineOfSight(desired, look);
 
   const returningToManualView = phase === 'playing' && manualCamera.enabled
     && !residentAction && !directPokeAction && !(cameraReaction > 0 && catAction);
@@ -4064,6 +4270,7 @@ function updateCamera(dt) {
   camera.position.lerp(desired, follow);
   resolveTownCameraCollision(camera.position, .28);
   cameraLook.lerp(look, 1 - Math.exp(-dt * (cameraReaction > 0 || directPokeAction ? 6.5 : 3.2)));
+  resolveTownLineOfSight(camera.position, cameraLook, .42);
   camera.fov = THREE.MathUtils.lerp(camera.fov, desiredFov, 1 - Math.exp(-dt * 4));
   camera.updateProjectionMatrix();
   if (cameraShake > .001) {
@@ -4074,6 +4281,7 @@ function updateCamera(dt) {
   camera.lookAt(cameraLook);
 }
 
+let debugPerformanceFrame = 0;
 function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(clock.getDelta(), .05);
@@ -4130,6 +4338,12 @@ function animate() {
   updateEnvironment(dt);
   sun.castShadow = sun.intensity > .35;
   renderer.render(scene, camera);
+  if (import.meta.env.DEV && ++debugPerformanceFrame % 30 === 0) {
+    document.documentElement.dataset.renderCalls = String(renderer.info.render.calls);
+    document.documentElement.dataset.renderTriangles = String(renderer.info.render.triangles);
+    document.documentElement.dataset.renderGeometries = String(renderer.info.memory.geometries);
+    document.documentElement.dataset.renderTextures = String(renderer.info.memory.textures);
+  }
 }
 
 canvas.addEventListener('pointermove', event => {
