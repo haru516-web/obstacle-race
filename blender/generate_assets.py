@@ -22,7 +22,8 @@ PROJECT_ROOT = Path(sys.argv[sys.argv.index("--") + 1]).resolve() if "--" in sys
 MODEL_DIR = PROJECT_ROOT / "public" / "models"
 SOURCE_DIR = PROJECT_ROOT / "blender" / "output"
 PREVIEW_DIR = PROJECT_ROOT / "blender" / "previews"
-for directory in (MODEL_DIR, SOURCE_DIR, PREVIEW_DIR):
+TURNAROUND_DIR = PROJECT_ROOT / "blender" / "turnarounds"
+for directory in (MODEL_DIR, SOURCE_DIR, PREVIEW_DIR, TURNAROUND_DIR):
     directory.mkdir(parents=True, exist_ok=True)
 
 
@@ -205,6 +206,84 @@ def sculpted_blob(
     return finish_object(obj, name, location, scale, item_material, parent, role)
 
 
+def metaball_cloud(name, lobes, item_material, parent=None, resolution=0.045):
+    """Create one watertight cloud mesh from overlapping ellipsoid lobes."""
+    data = bpy.data.metaballs.new(f"{name} volume")
+    data.resolution = resolution
+    data.render_resolution = max(0.025, resolution * 0.72)
+    data.threshold = 0.62
+    obj = bpy.data.objects.new(name, data)
+    bpy.context.scene.collection.objects.link(obj)
+    for location, scale in lobes:
+        element = data.elements.new()
+        element.type = "ELLIPSOID"
+        element.co = to_blender_location(location)
+        element.radius = 1.0
+        element.size_x = scale[0]
+        element.size_y = scale[2]
+        element.size_z = scale[1]
+        element.stiffness = 2.0
+    bpy.ops.object.select_all(action="DESELECT")
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.convert(target="MESH")
+    obj = bpy.context.object
+    obj.name = name
+    if parent:
+        obj.parent = parent
+    obj.data.materials.append(item_material)
+    for polygon in obj.data.polygons:
+        polygon.use_smooth = True
+    return obj
+
+
+def cloud_union_patch(name, lobes, center_z, depth, item_material, parent=None, samples=96):
+    """Extrude the visible union envelope of overlapping 2D ellipses."""
+    min_x = min(cx - rx for cx, cy, rx, ry in lobes)
+    max_x = max(cx + rx for cx, cy, rx, ry in lobes)
+    top = []
+    bottom = []
+    for index in range(samples + 1):
+        x = min_x + (max_x - min_x) * index / samples
+        upper_values = []
+        lower_values = []
+        for cx, cy, rx, ry in lobes:
+            normalized = (x - cx) / max(rx, 1e-6)
+            if abs(normalized) <= 1.0:
+                height = ry * math.sqrt(max(0.0, 1.0 - normalized * normalized))
+                upper_values.append(cy + height)
+                lower_values.append(cy - height)
+        if upper_values:
+            top.append((x, max(upper_values)))
+            bottom.append((x, min(lower_values)))
+    outline = top + list(reversed(bottom))
+    vertices = []
+    for z in (center_z - depth, center_z + depth):
+        vertices.extend(to_blender_location((x, y, z)) for x, y in outline)
+    count = len(outline)
+    faces = [tuple(range(count)), tuple(reversed(range(count, count * 2)))]
+    for index in range(count):
+        nxt = (index + 1) % count
+        faces.append((index, nxt, count + nxt, count + index))
+    mesh_data = bpy.data.meshes.new(f"{name} cloud envelope")
+    mesh_data.from_pydata(vertices, [], faces)
+    mesh_data.update()
+    obj = bpy.data.objects.new(name, mesh_data)
+    bpy.context.scene.collection.objects.link(obj)
+    bevel_modifier = obj.modifiers.new("Cloud softened rim", "BEVEL")
+    bevel_modifier.width = min(depth * 0.65, 0.045)
+    bevel_modifier.segments = 4
+    bevel_modifier.limit_method = "ANGLE"
+    bpy.context.view_layer.objects.active = obj
+    bpy.ops.object.modifier_apply(modifier=bevel_modifier.name)
+    if parent:
+        obj.parent = parent
+    obj.data.materials.append(item_material)
+    for polygon in obj.data.polygons:
+        polygon.use_smooth = len(polygon.vertices) == 4
+    return obj
+
+
 def soft_cone(name, location, radius, depth, scale, item_material, parent=None, tip_ratio=0.18):
     """Rounded, slightly truncated cone for ears/horns with no CG-sharp tip."""
     bpy.ops.mesh.primitive_cone_add(vertices=32, radius1=radius, radius2=radius * tip_ratio, depth=depth)
@@ -264,6 +343,93 @@ def irregular_patch(
     for polygon in finished.data.polygons:
         polygon.use_smooth = len(polygon.vertices) == 4
     return finished
+
+
+def ellipsoid_surface_patch(
+    name,
+    center,
+    half_size,
+    radii,
+    body_center_y,
+    item_material,
+    parent=None,
+    surface="front",
+    seed=0.0,
+    points=36,
+    rings=6,
+    offset=0.006,
+    pear=0.0,
+    body_center_z=0.0,
+):
+    """Build a zero-thickness marking conforming to an ellipsoid.
+
+    A flat marking card looks acceptable in its hero view but exposes a dark
+    vertical edge from the other two turnaround cameras.  This mesh samples the
+    host ellipsoid for every ring, so it remains attached in all three views and
+    has no side wall that can become a floating rod.
+    """
+    rx, ry, rz = radii
+    center_a, center_y = center
+    size_a, size_y = half_size
+    vertices = []
+
+    def point_for(a, y):
+        y_n = (y - body_center_y) / max(ry, 1e-6)
+        lower_weight = max(0.0, min(1.0, (0.55 - y_n) / 1.55))
+        upper_weight = max(0.0, min(1.0, (y_n + 0.15) / 1.15))
+        effective_rx = rx * (1.0 + pear * (0.24 * lower_weight - 0.08 * upper_weight))
+        effective_rz = rz * (1.0 + pear * (0.15 * lower_weight - 0.05 * upper_weight))
+        if surface in ("front", "back"):
+            x = a
+            remaining = max(0.0025, 1.0 - (x / max(effective_rx, 1e-6)) ** 2 - y_n ** 2)
+            z_sign = -1.0 if surface == "front" else 1.0
+            z = body_center_z + z_sign * (effective_rz * math.sqrt(remaining) + offset)
+        else:
+            z = a
+            remaining = max(0.0025, 1.0 - ((z - body_center_z) / max(effective_rz, 1e-6)) ** 2 - y_n ** 2)
+            x_sign = -1.0 if surface == "left" else 1.0
+            x = x_sign * (effective_rx * math.sqrt(remaining) + offset)
+        return to_blender_location((x, y, z))
+
+    vertices.append(point_for(center_a, center_y))
+    for ring in range(1, rings + 1):
+        radial = ring / rings
+        for index in range(points):
+            angle = math.tau * index / points
+            boundary_weight = radial ** 2
+            wobble = 1.0 + boundary_weight * (
+                0.075 * math.sin(angle * 3 + seed)
+                + 0.035 * math.sin(angle * 5 - seed * 0.71)
+            )
+            a = center_a + size_a * radial * math.cos(angle) * wobble
+            y = center_y + size_y * radial * math.sin(angle) * wobble
+            vertices.append(point_for(a, y))
+
+    faces = []
+    for index in range(points):
+        faces.append((0, 1 + index, 1 + (index + 1) % points))
+    for ring in range(1, rings):
+        inner_start = 1 + (ring - 1) * points
+        outer_start = 1 + ring * points
+        for index in range(points):
+            nxt = (index + 1) % points
+            faces.append((inner_start + index, outer_start + index, outer_start + nxt, inner_start + nxt))
+    if surface in ("front", "right"):
+        faces = [tuple(reversed(face)) for face in faces]
+
+    mesh_data = bpy.data.meshes.new(f"{name} conformal surface")
+    mesh_data.from_pydata(vertices, [], faces)
+    mesh_data.update()
+    obj = bpy.data.objects.new(name, mesh_data)
+    bpy.context.scene.collection.objects.link(obj)
+    if parent:
+        obj.parent = parent
+    obj.data.materials.append(item_material)
+    obj["role"] = "conformal_marking"
+    obj["surface"] = surface
+    for polygon in obj.data.polygons:
+        polygon.use_smooth = True
+    return obj
 
 
 def rounded_cube(name, location, scale, item_material, parent=None, role=None, bevel=0.22):
@@ -1822,6 +1988,44 @@ def save_and_render(name: str) -> None:
     bpy.ops.render.render(write_still=True)
 
 
+def render_turnaround_views(name: str, center_height: float, ortho_scale: float) -> None:
+    """Render measurement-friendly orthographic front/right/back views.
+
+    The perspective beauty preview is useful for mood but invalid for checking a
+    turnaround.  These fixed views are the mandatory modelling QA artifacts.
+    """
+    scene = bpy.context.scene
+    camera = scene.camera
+    camera.data.type = "ORTHO"
+    camera.data.ortho_scale = ortho_scale
+    scene.render.resolution_x = 520
+    scene.render.resolution_y = 620
+    scene.render.resolution_percentage = 100
+    scene.render.film_transparent = False
+    scene.world.color = (0.91, 0.88, 0.82)
+    for obj in scene.objects:
+        if obj.name == "Preview Ground":
+            obj.hide_render = True
+    # A neutral rear fill prevents the back view from being judged under a
+    # different exposure than the front view.
+    bpy.ops.object.light_add(type="AREA", location=(0, -4.5, 5.0))
+    rear_fill = bpy.context.object
+    rear_fill.name = "Turnaround Neutral Fill"
+    rear_fill.data.energy = 650
+    rear_fill.data.size = 5.0
+    look_at(rear_fill, (0, 0, center_height))
+    views = {
+        "front": ((0, 8.0, center_height), (0, 0, center_height)),
+        "right": ((8.0, 0, center_height), (0, 0, center_height)),
+        "back": ((0, -8.0, center_height), (0, 0, center_height)),
+    }
+    for view_name, (location, target) in views.items():
+        camera.location = location
+        look_at(camera, target)
+        scene.render.filepath = str(TURNAROUND_DIR / f"{name}-{view_name}.png")
+        bpy.ops.render.render(write_still=True)
+
+
 def generate_character(name: str, builder) -> None:
     reset_scene()
     root = builder()
@@ -1833,6 +2037,12 @@ def generate_character(name: str, builder) -> None:
     else:
         setup_preview()
     save_and_render(name)
+    if name == "komugi":
+        render_turnaround_views(name, center_height=1.42, ortho_scale=3.28)
+    elif name == "mochiushi":
+        render_turnaround_views(name, center_height=1.34, ortho_scale=3.12)
+    else:
+        render_turnaround_views(name, center_height=1.48, ortho_scale=3.38)
 
 
 def generate_town() -> None:
@@ -1869,13 +2079,325 @@ def generate_town() -> None:
     save_and_render("town_kit")
 
 
+# ---------------------------------------------------------------------------
+# Canonical turnaround builds
+# ---------------------------------------------------------------------------
+# These builders deliberately follow references/characters rather than the
+# earlier "hero-2" interpretations above.  The reference sheets are the design
+# authority; extra surface detail is allowed only when it does not alter an
+# approved silhouette, marking map or facial landmark.
+
+
+def build_komugi_turnaround_v3() -> bpy.types.Object:
+    orange = tune_character_surface(material(
+        "Komugi V3 - Wheat Fur", "#f19a45", roughness=0.72,
+        subsurface=0.055, coat=0.018, specular=0.27,
+    ), sheen=0.12, sheen_roughness=0.78)
+    stripe = tune_character_surface(material(
+        "Komugi V3 - Wheat Stripe", "#df8136", roughness=0.74,
+        subsurface=0.045, coat=0.015, specular=0.25,
+    ), sheen=0.10, sheen_roughness=0.80)
+    cream = tune_character_surface(material(
+        "Komugi V3 - Cream Fur", "#fff1d6", roughness=0.75,
+        subsurface=0.065, coat=0.015, specular=0.26,
+    ), sheen=0.13, sheen_roughness=0.80)
+    inner = tune_character_surface(material(
+        "Komugi V3 - Ear Rose", "#fc8f6a", roughness=0.66,
+        subsurface=0.085, coat=0.025, specular=0.29,
+    ), sheen=0.05, sheen_roughness=0.68)
+    ink = material("Komugi V3 - Cocoa Ink", "#3b271f", roughness=0.46, coat=0.05, specular=0.32)
+    paw = material("Komugi V3 - Paw Line", "#d27b56", roughness=0.62, coat=0.02, specular=0.27)
+    blue = material("Frustration Drop", "#9edce5", roughness=0.24, coat=0.28, specular=0.46)
+
+    model = empty("model")
+    model["asset"] = "komugi"
+    model["design_version"] = "komugi-turnaround-3"
+    model["reference"] = "references/characters/komugi-turnaround.png"
+    model["approved_views"] = "front,right,back"
+
+    # Reference ratio: the oversized head owns roughly 71% of the visible
+    # height; the torso is intentionally tiny and almost hidden by the jaw.
+    sculpted_blob(
+        "body", (0, 0.56, 0.035), (0.54, 0.53, 0.41), orange, model,
+        pear=0.18, boxiness=0.10, bottom_flatten=0.58,
+        segments=48, rings=32,
+    )
+    sculpted_blob(
+        "head", (0, 1.857, 0.0), (1.20, 0.995, 0.98), orange, model,
+        boxiness=0.82, crown_dip=0.095, cheek_bulge=0.05,
+        bottom_flatten=0.20, segments=64, rings=44,
+    )
+
+    # Broad triangular ears are integrated into the head silhouette.  No crown
+    # tufts or coloured back tips appear on the approved sheet.
+    left_ear = soft_cone("leftEar", (-0.72, 2.673, 0.02), 0.43, 0.71, (1.03, 1.0, 0.62), orange, model, tip_ratio=0.10)
+    right_ear = soft_cone("rightEar", (0.72, 2.673, 0.02), 0.43, 0.71, (1.03, 1.0, 0.62), orange, model, tip_ratio=0.10)
+    left_ear.rotation_euler[1] = -0.08
+    right_ear.rotation_euler[1] = 0.08
+    inner_l = soft_cone("innerL", (-0.72, 2.653, -0.150), 0.205, 0.42, (0.90, 1.0, 0.28), inner, model, tip_ratio=0.12)
+    inner_r = soft_cone("innerR", (0.72, 2.653, -0.150), 0.205, 0.42, (0.90, 1.0, 0.28), inner, model, tip_ratio=0.12)
+    inner_l.rotation_euler[1] = -0.08
+    inner_r.rotation_euler[1] = 0.08
+
+    # The reference muzzle is a simple double lobe.  It is not a ruff, blush,
+    # whisker pad or protruding realistic snout.
+    # Shallow overlapping pads reproduce the reference's cream double lobe.
+    # Their reduced depth keeps the shape graphic while retaining a soft 3D
+    # rim during close camera interaction.
+    sculpted_blob("maskL", (-0.24, 1.12, -0.735), (0.47, 0.235, 0.040), cream, model, boxiness=0.08, segments=40, rings=24)
+    sculpted_blob("maskR", (0.24, 1.12, -0.735), (0.47, 0.235, 0.040), cream, model, boxiness=0.08, segments=40, rings=24)
+    empty("cheekL", model, (-0.56, 1.31, -0.79))
+    empty("cheekR", model, (0.56, 1.31, -0.79))
+
+    for side, x in (("L", -0.375), ("R", 0.375)):
+        sculpted_blob(f"eye{side}", (x, 1.40, -1.020), (0.082, 0.115, 0.022), ink, model, segments=28, rings=18)
+        # Runtime compatibility nodes remain non-visual because the sheet has
+        # solid eyes without separate irises or sparkle discs.
+        empty(f"eyeSpark{side}", model, (x, 1.40, -1.05))
+        empty(f"eyeSpark{side}2", model, (x, 1.40, -1.05))
+    brow_l = curve("browL", [(-0.082, 0.03, 0), (0.082, -0.03, 0)], 0.020, ink, model, (-0.375, 1.64, -1.000))
+    brow_r = curve("browR", [(-0.082, -0.03, 0), (0.082, 0.03, 0)], 0.020, ink, model, (0.375, 1.64, -1.000))
+    brow_l.rotation_euler[1] = -0.04
+    brow_r.rotation_euler[1] = 0.04
+    rounded_triangle_patch("nose", (0, 1.23, -0.800), 0.105, 0.075, 0.016, ink, model, "nose")
+    curve("mouthL", [(0, 0.035, 0), (-0.065, -0.045, 0)], 0.015, ink, model, (-0.005, 1.19, -0.785))
+    curve("mouthR", [(0, 0.035, 0), (0.065, -0.045, 0)], 0.015, ink, model, (0.005, 1.19, -0.785))
+    pout = curve("pout", [(-0.09, 0, 0), (0, 0.045, 0), (0.09, 0, 0)], 0.019, ink, model, (0, 1.17, -0.788))
+    pout.hide_render = True
+
+    for index, x in enumerate((-0.25, 0.0, 0.25)):
+        ellipsoid_surface_patch(
+            f"stripeFront{index}", (x, 2.45 + (0.014 if index == 1 else 0)),
+            (0.050, 0.205 if index == 1 else 0.175),
+            (1.20, 0.995, 0.98), 1.857, stripe, model,
+            surface="front", seed=2.0 + index * 1.4,
+            points=24, rings=5, offset=0.075,
+        )
+
+    sculpted_blob("belly", (0, 0.47, -0.415), (0.26, 0.29, 0.035), cream, model, boxiness=0.08, segments=34, rings=22)
+    for side, x, direction in (("L", -0.33, -1), ("R", 0.33, 1)):
+        arm = empty(f"arm{side}", model, (x, 0.68, 0.0))
+        front_paw = sculpted_blob(f"frontPaw{side}", (0, 0, -0.405), (0.13, 0.17, 0.075), orange, arm, pear=0.12, segments=30, rings=18)
+        front_paw.rotation_euler[1] = direction * 0.26
+        sculpted_blob(f"rearPaw{side}", (direction * 0.075, -0.02, 0.385), (0.12, 0.15, 0.070), orange, arm, pear=0.10, segments=28, rings=18)
+        empty(f"pawPad{side}", arm, (0, -0.06, -0.48))
+        for claw_index, dx in enumerate((-0.036, 0.0, 0.036)):
+            curve(f"finger{side}{claw_index}", [(0, 0.02, 0), (0, -0.02, 0)], 0.005, ink, arm, (dx, -0.06, -0.491))
+        sculpted_blob(f"foot{side}", (x * 0.88, 0.10, -0.05), (0.11, 0.07, 0.18), orange, model, bottom_flatten=0.72, segments=28, rings=18)
+
+    tail_pivot = empty("tailPivot", model, (0.42, 0.46, 0.28))
+    curve("tail", [(0, 0, 0), (0.06, 0.01, 0.14), (0.12, 0.14, 0.26), (0.08, 0.27, 0.31)], 0.072, orange, tail_pivot)
+    sculpted_blob("tailTip", (0.08, 0.27, 0.31), (0.082, 0.090, 0.078), orange, tail_pivot, pear=-0.18, segments=24, rings=16)
+    # Two low, shallow arcs create the tiny W-shaped rear-leg separation from
+    # the sheet.  Keeping them close to the feet avoids the former face-like
+    # floating chevron.
+    curve("rumpLineL", [(-0.20, 0.04, 0), (-0.11, -0.035, 0), (0.0, 0.025, 0)], 0.013, ink, model, (0, 0.205, 0.455))
+    curve("rumpLineR", [(0.20, 0.04, 0), (0.11, -0.035, 0), (0.0, 0.025, 0)], 0.013, ink, model, (0, 0.205, 0.455))
+    drop_l = uv_sphere("frustrationDropL", (-0.50, 1.53, -0.94), (0.035, 0.080, 0.020), blue, model, segments=18, rings=10)
+    drop_r = uv_sphere("frustrationDropR", (0.50, 1.53, -0.94), (0.035, 0.080, 0.020), blue, model, segments=18, rings=10)
+    drop_l.hide_render = drop_r.hide_render = True
+    return model
+
+
+def build_mochiushi_turnaround_v3() -> bpy.types.Object:
+    milk = tune_character_surface(material(
+        "Mochiushi V3 - Warm Milk", "#fae8d5", roughness=0.78,
+        subsurface=0.060, coat=0.016, specular=0.28,
+    ), sheen=0.11, sheen_roughness=0.78)
+    spot = tune_character_surface(material(
+        "Mochiushi V3 - Cocoa Patch", "#594746", roughness=0.76,
+        subsurface=0.035, coat=0.016, specular=0.27,
+    ), sheen=0.08, sheen_roughness=0.76)
+    cheek = tune_character_surface(material(
+        "Mochiushi V3 - Strawberry Cheek", "#f59783", roughness=0.64,
+        subsurface=0.090, coat=0.025, specular=0.29,
+    ), sheen=0.05, sheen_roughness=0.68)
+    belly_mat = tune_character_surface(material(
+        "Mochiushi V3 - Custard Belly", "#fbd08e", roughness=0.72,
+        subsurface=0.060, coat=0.018, specular=0.27,
+    ), sheen=0.08, sheen_roughness=0.74)
+    ink = material("Mochiushi V3 - Cocoa Ink", "#3b2e27", roughness=0.45, coat=0.05, specular=0.31)
+
+    model = empty("model")
+    model["asset"] = "mochiushi"
+    model["design_version"] = "mochiushi-turnaround-3"
+    model["reference"] = "references/characters/mochiushi-turnaround.png"
+    model["approved_views"] = "front,right,back"
+
+    # One continuous pear-shaped mass is the defining turnaround feature.
+    # `head` is an animation/control node, not a second outlined skull.
+    body_radii = (1.00, 1.32, 1.04)
+    body_center_y = 1.35
+    sculpted_blob(
+        "body", (0, body_center_y, 0.03), body_radii, milk, model,
+        pear=0.58, boxiness=0.0, crown_dip=0.0, cheek_bulge=0.02,
+        bottom_flatten=0.56, segments=64, rings=44,
+    )
+    empty("head", model, (0, 1.95, 0))
+
+    # Huge circular cheeks are the visual hook.  They stay shallow so the side
+    # view remains a single bean instead of gaining a protruding snout.
+    sculpted_blob("cheekL", (-0.50, 1.78, -0.76), (0.35, 0.32, 0.32), cheek, model, boxiness=0.03, segments=42, rings=28)
+    sculpted_blob("cheekR", (0.50, 1.78, -0.76), (0.35, 0.32, 0.32), cheek, model, boxiness=0.03, segments=42, rings=28)
+    ellipsoid_surface_patch(
+        "belly", (0.0, 1.10), (0.88, 0.75), body_radii, body_center_y,
+        belly_mat, model, surface="front", seed=0.8, points=44, rings=8,
+        pear=0.58, body_center_z=0.03, offset=0.034,
+    )
+
+    for side, x, direction in (("L", -0.78, -1), ("R", 0.78, 1)):
+        ear = sculpted_blob(
+            f"ear{side}", (x, 2.06 if side == "L" else 2.10, -0.10),
+            (0.48 if side == "L" else 0.52, 0.20, 0.18),
+            milk, model, pear=-0.26,
+            asymmetry=direction * 0.18, segments=38, rings=24,
+        )
+        ear.rotation_euler[1] = direction * (0.72 if side == "L" else 0.62)
+        ear_spot = sculpted_blob(
+            f"earSpot{side}", (x + direction * 0.035, 2.10 if side == "L" else 2.14, -0.285),
+            (0.28 if side == "L" else 0.26, 0.15, 0.060), spot, model,
+            pear=-0.18, segments=28, rings=18,
+        )
+        ear_spot.rotation_euler[1] = ear.rotation_euler[1]
+        arm_x = -0.25 if side == "L" else 0.25
+        sculpted_blob(f"arm{side}", (arm_x, 1.50, -1.015), (0.12, 0.10, 0.070), milk, model, pear=0.10, segments=28, rings=18)
+        for finger_index, dx in enumerate((-0.038, 0.0, 0.038)):
+            curve(f"finger{side}{finger_index}", [(0, 0.018, 0), (0, -0.018, 0)], 0.0045, ink, model, (arm_x + dx, 1.49, -1.091))
+        foot_x = -0.78 if side == "L" else 0.78
+        sculpted_blob(f"foot{side}", (foot_x, 0.27, -0.12), (0.15, 0.075, 0.18), milk, model, bottom_flatten=0.78, segments=28, rings=18)
+
+    # The sheet includes two very short rounded horn nubs, largely hidden by
+    # the ears in front view.
+    for side, x, direction in (("L", -0.34, -1), ("R", 0.34, 1)):
+        sculpted_blob(f"horn{side}", (x, 2.61, 0.02), (0.09, 0.14, 0.08), spot, model, pear=-0.18, segments=24, rings=16)
+
+    # The sheet uses tiny horizontal eyes and a nearly invisible mouth; no
+    # glossy iris/pupil stack or protruding leather muzzle is introduced.
+    for side, x in (("L", -0.19), ("R", 0.19)):
+        sculpted_blob(f"eye{side}", (x, 1.82, -1.025), (0.060, 0.035, 0.018), ink, model, boxiness=0.15, segments=22, rings=14)
+    sculpted_blob("nose", (0, 1.75, -1.035), (0.032, 0.020, 0.012), ink, model, segments=18, rings=10)
+    mouth_l = curve("mouthL", [(0, 0, 0), (-0.035, -0.004, 0)], 0.008, ink, model, (-0.003, 1.70, -1.040))
+    mouth_r = curve("mouthR", [(0, 0, 0), (0.035, -0.004, 0)], 0.008, ink, model, (0.003, 1.70, -1.040))
+    mouth_l.hide_render = mouth_r.hide_render = True
+    pout = curve("pout", [(-0.07, 0, 0), (0, 0.035, 0), (0.07, 0, 0)], 0.014, ink, model, (0, 1.70, -1.042))
+    pout.hide_render = True
+
+    # View-specific coat map projected directly onto the body ellipsoid.  The
+    # zero-thickness curved patches cannot turn into rods in adjacent views.
+    for name, center, half_size, seed in (
+        ("spotFrontCrownL", (0.35, 2.31), (0.24, 0.24), 1.1),
+        ("spotFrontShoulderR", (-0.86, 1.19), (0.085, 0.18), 2.4),
+        ("spotFrontLowerR", (-0.91, 0.78), (0.075, 0.22), 3.3),
+    ):
+        ellipsoid_surface_patch(name, center, half_size, body_radii, body_center_y, spot, model, surface="front", seed=seed, pear=0.58, body_center_z=0.03, offset=0.034)
+    for name, center, half_size, seed in (
+        ("spotSideShoulderR", (0.63, 1.79), (0.06, 0.16), 4.5),
+        ("spotSideBellyR", (0.50, 1.05), (0.42, 0.52), 5.8),
+    ):
+        ellipsoid_surface_patch(name, center, half_size, body_radii, body_center_y, spot, model, surface="right", seed=seed, points=40, rings=7, pear=0.58, body_center_z=0.03, offset=0.034)
+    for name, center, half_size, seed in (
+        ("spotBackUpperR", (0.44, 2.24), (0.24, 0.31), 7.0),
+        ("spotBackLowerL", (-0.58, 0.95), (0.34, 0.43), 8.2),
+        ("spotBackCenterR", (0.45, 1.31), (0.19, 0.17), 9.4),
+        ("spotBackLowerR", (0.76, 0.88), (0.20, 0.36), 10.6),
+    ):
+        ellipsoid_surface_patch(name, center, half_size, body_radii, body_center_y, spot, model, surface="back", seed=seed, points=40, rings=7, pear=0.58, body_center_z=0.03, offset=0.034)
+
+    # The approved tail is a compact rear curl, not a long animated cord.
+    tail_root = empty("tailRoot", model, (0, 0.37, 0.86))
+    curve("tail", [(0, 0, 0), (0.10, -0.03, 0.05), (0.12, -0.10, 0.085), (0.03, -0.16, 0.07), (-0.035, -0.10, 0.025)], 0.050, milk, tail_root)
+    sculpted_blob("tailTip", (-0.035, -0.10, 0.025), (0.060, 0.070, 0.052), spot, tail_root, pear=-0.18, segments=20, rings=12)
+    return model
+
+
+def build_mofujii_reference_v3() -> bpy.types.Object:
+    wool = tune_character_surface(material(
+        "Mofujii V3 - Oat Wool", "#e7c7a7", roughness=0.80,
+        subsurface=0.060, coat=0.015, specular=0.27,
+    ), sheen=0.12, sheen_roughness=0.80)
+    ivory = tune_character_surface(material(
+        "Mofujii V3 - Beard Ivory", "#fff0d5", roughness=0.82,
+        subsurface=0.070, coat=0.012, specular=0.26,
+    ), sheen=0.13, sheen_roughness=0.82)
+    ear_skin = material("Mofujii V3 - Ear Rose", "#ec9a85", roughness=0.66, subsurface=0.08, coat=0.02, specular=0.29)
+    horn = material("Mofujii V3 - Horn Taupe", "#80685b", roughness=0.54, coat=0.08, specular=0.34)
+    ink = material("Mofujii V3 - Cocoa Ink", "#49372f", roughness=0.44, coat=0.06, specular=0.32)
+    nose_mat = material("Mofujii V3 - Nose", "#70504a", roughness=0.40, coat=0.10, specular=0.36)
+    wood = material("Mofujii V3 - Cane Wood", "#80553d", roughness=0.48, coat=0.10, specular=0.35)
+
+    model = empty("model")
+    model["asset"] = "mofujii"
+    model["design_version"] = "mofujii-front-authority-3"
+    model["reference"] = "references/characters/mofujii-front-reference.png"
+    model["approved_views"] = "front"
+    model["provisional_views"] = "right,back"
+
+    sculpted_blob(
+        "body", (0, 1.14, 0.05), (1.55, 1.14, 1.00), wool, model,
+        pear=0.66, boxiness=0.10, crown_dip=0.02, bottom_flatten=0.58,
+        segments=64, rings=44,
+    )
+    sculpted_blob(
+        "head", (0, 2.13, -0.24), (0.78, 0.53, 0.76), wool, model,
+        pear=0.10, boxiness=0.15, cheek_bulge=0.06,
+        segments=52, rings=36,
+    )
+
+    for side, x, direction in (("L", -0.58, -1), ("R", 0.58, 1)):
+        horn_obj = soft_cone(f"horn{side}", (x, 2.61, -0.08), 0.17, 0.38, (0.86, 1.0, 0.76), horn, model, tip_ratio=0.36)
+        horn_obj.rotation_euler[1] = direction * 0.28
+        ear_obj = sculpted_blob(f"ear{side}", (x * 1.43, 2.06, -0.18), (0.40, 0.18, 0.17), wool, model, pear=-0.28, segments=36, rings=22)
+        ear_obj.rotation_euler[1] = direction * 0.62
+        inner_obj = sculpted_blob(f"earInner{side}", (0, 0, -0.88), (0.68, 0.62, 0.035), ear_skin, ear_obj, pear=-0.22, segments=24, rings=16)
+        inner_obj.scale.y *= 0.40
+
+    # Small sleepy eyes and oversized cloud brows match the supplied front art.
+    for side, x in (("L", -0.27), ("R", 0.27)):
+        sculpted_blob(f"eye{side}", (x, 2.18, -1.000), (0.070, 0.038, 0.018), ink, model, segments=22, rings=14)
+        brow_root = empty(f"brow{side}", model, (x, 2.39, -0.982))
+        cloud_union_patch(
+            f"browPuff{side}",
+            [(-0.072, 0.0, 0.17, 0.12), (0.072, 0.005, 0.17, 0.12)],
+            0.0, 0.035, ivory, brow_root, samples=48,
+        )
+    sculpted_blob("nose", (0, 2.10, -1.010), (0.115, 0.070, 0.025), nose_mat, model, segments=26, rings=16)
+    curve("mouthL", [(0, 0, 0), (-0.055, -0.025, 0)], 0.012, ink, model, (-0.004, 2.02, -1.018))
+    curve("mouthR", [(0, 0, 0), (0.055, -0.025, 0)], 0.012, ink, model, (0.004, 2.02, -1.018))
+    pout = curve("pout", [(-0.09, 0, 0), (0, 0.04, 0), (0.09, 0, 0)], 0.017, ink, model, (0, 2.00, -1.020))
+    pout.hide_render = True
+
+    beard = empty("beard", model)
+    upper_lobes = []
+    lower_lobes = []
+    for index in range(4):
+        width = 0.30
+        x = (index - 1.5) * (width * 1.15)
+        upper_lobes.append((x, 1.68, width, 0.31))
+    for index in range(4):
+        width = 0.33
+        x = (index - 1.5) * (width * 1.10)
+        lower_lobes.append((x, 1.14, width, 0.35))
+    cloud_union_patch("beardPuffUpper", upper_lobes, -1.015, 0.082, ivory, beard, samples=108)
+    cloud_union_patch("beardPuffLower", lower_lobes, -1.040, 0.084, ivory, beard, samples=108)
+
+    for side, x, direction in (("L", -1.07, -1), ("R", 1.07, 1)):
+        sculpted_blob(f"arm{side}", (x, 0.98, -0.62), (0.18, 0.28, 0.15), wool, model, pear=0.20, segments=28, rings=18)
+        sculpted_blob(f"foot{side}", (x * 0.56, 0.08, -0.18), (0.25, 0.11, 0.25), wool, model, bottom_flatten=0.74, segments=28, rings=18)
+
+    cane_root = empty("cane", model, (-1.16, 0.92, -0.78))
+    cylinder("caneShaft", (0, -0.02, 0), 0.055, 1.62, (1, 1, 1), wood, cane_root, vertices=28)
+    hook = curve("caneHook", [(0, 0.78, 0), (0, 0.98, 0), (-0.12, 1.10, 0), (-0.24, 1.02, 0), (-0.22, 0.88, 0)], 0.055, wood, cane_root)
+    hook.rotation_euler[2] = 0.0
+    return model
+
+
 REQUESTED_ASSETS = set(sys.argv[sys.argv.index("--") + 2 :]) if "--" in sys.argv else set()
 if not REQUESTED_ASSETS or "komugi" in REQUESTED_ASSETS:
-    generate_character("komugi", build_komugi)
+    generate_character("komugi", build_komugi_turnaround_v3)
 if not REQUESTED_ASSETS or "mochiushi" in REQUESTED_ASSETS:
-    generate_character("mochiushi", build_cow)
+    generate_character("mochiushi", build_mochiushi_turnaround_v3)
 if not REQUESTED_ASSETS or "mofujii" in REQUESTED_ASSETS:
-    generate_character("mofujii", build_goat)
+    generate_character("mofujii", build_mofujii_reference_v3)
 if not REQUESTED_ASSETS or "town_kit" in REQUESTED_ASSETS:
     generate_town()
 print(f"Generated Blender assets in {MODEL_DIR}")

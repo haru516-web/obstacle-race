@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "coordinateSystem": "Three.js x-right, y-up, z-back; front-facing details use negative z",
+  "characters": {
+    "komugi": {
+      "reference": "komugi-turnaround.png",
+      "authority": ["front", "right", "back"],
+      "silhouette": {
+        "frontWidthToHeight": 0.80,
+        "rightWidthToHeight": 0.65,
+        "backWidthToHeight": 0.78,
+        "sideDepthToFrontWidth": 0.83,
+        "headShareOfVisibleHeight": 0.72,
+        "tolerance": 0.05
+      },
+      "required": [
+        "square-rounded oversized head",
+        "small compact body",
+        "three forehead stripes only",
+        "cream double-lobed muzzle",
+        "cream oval belly",
+        "plain orange side tail",
+        "small rear rump line"
+      ],
+      "forbidden": [
+        "crown tufts",
+        "neck ruff",
+        "visible blush circles",
+        "amber irises",
+        "whiskers",
+        "cream tail tip",
+        "back stripes"
+      ]
+    },
+    "mochiushi": {
+      "reference": "mochiushi-turnaround.png",
+      "authority": ["front", "right", "back"],
+      "silhouette": {
+        "frontWidthToHeight": 0.83,
+        "rightWidthToHeight": 0.85,
+        "backWidthToHeight": 0.83,
+        "sideBodyDepthToHeight": 0.79,
+        "singleBodyMass": true,
+        "tolerance": 0.05
+      },
+      "required": [
+        "single pear bean body",
+        "huge strawberry cheeks",
+        "tiny horizontal eyes",
+        "large warm yellow belly",
+        "drooping ears",
+        "reference-matched coat patches",
+        "small curled tail"
+      ],
+      "forbidden": [
+        "separate outlined head",
+        "iris and pupil stacks",
+        "long cord tail",
+        "dark hoof caps",
+        "protruding muzzle"
+      ]
+    },
+    "mofujii": {
+      "reference": "mofujii-front-reference.png",
+      "authority": ["front"],
+      "provisional": ["right", "back"],
+      "silhouette": {
+        "frontWidthToHeight": 1.08,
+        "bodyShareOfVisibleHeight": 0.77,
+        "tolerance": 0.05
+      },
+      "required": [
+        "very wide elderly goat bean",
+        "small tucked face",
+        "two short swept horns",
+        "low drooping ears",
+        "two-tier cloud beard",
+        "tiny feet",
+        "right-hand cane"
+      ],
+      "forbidden": [
+        "large glossy anime eyes",
+        "long exposed legs",
+        "thin beard",
+        "athletic torso"
+      ]
+    }
+  }
+}

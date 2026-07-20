@@ -13,9 +13,15 @@ if (-not $BlenderExe) {
 }
 
 if (-not $BlenderExe) {
-    $portable = Join-Path $env:LOCALAPPDATA "CodexTools\Blender5.2\portable\blender-5.2.0-windows-x64\blender.exe"
-    if (Test-Path -LiteralPath $portable) {
-        $BlenderExe = $portable
+    $portableCandidates = @(
+        (Join-Path $env:LOCALAPPDATA "Programs\BlenderPortable52\blender-5.2.0-windows-x64\blender.exe"),
+        (Join-Path $env:LOCALAPPDATA "CodexTools\Blender5.2\portable\blender-5.2.0-windows-x64\blender.exe")
+    )
+    foreach ($portable in $portableCandidates) {
+        if (Test-Path -LiteralPath $portable) {
+            $BlenderExe = $portable
+            break
+        }
     }
 }
 
@@ -26,7 +32,8 @@ if (-not $BlenderExe -or -not (Test-Path -LiteralPath $BlenderExe)) {
 $generators = @(
     "generate_assets.py",
     "generate_hero_props.py",
-    "generate_bakery.py"
+    "generate_bakery.py",
+    "audit_character_assets.py"
 )
 
 foreach ($generator in $generators) {
