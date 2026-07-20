@@ -1,6 +1,13 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+import { RESIDENT_CONFIG, bondLevel, createResidentProgress } from './progression.js';
 import './style.css';
+
+const requestedVisualMode = new URLSearchParams(window.location.search).get('visual');
+const visualMode = ['procedural', 'hybrid'].includes(requestedVisualMode) ? requestedVisualMode : 'hybrid';
+document.documentElement.dataset.visualMode = visualMode;
 
 const canvas = document.querySelector('#game');
 const app = document.querySelector('#app');
@@ -28,8 +35,27 @@ const moodTierEls = [...document.querySelectorAll('[data-mood-tier]')];
 const destinationName = document.querySelector('#destinationName');
 const destinationDistance = document.querySelector('#destinationDistance');
 const directTouchHint = document.querySelector('#directTouchHint');
+const directTouchHintIcon = document.querySelector('#directTouchHintIcon');
+const directTouchHintTitle = document.querySelector('#directTouchHintTitle');
+const directTouchHintDetail = document.querySelector('#directTouchHintDetail');
 const pokeChargeEls = [...document.querySelectorAll('[data-poke-charge]')];
 const touchCountLabel = document.querySelector('#touchCount');
+const residentCards = [...document.querySelectorAll('[data-resident-card]')];
+const actionButtons = [...document.querySelectorAll('[data-action]')];
+const rewardTray = document.querySelector('#rewardTray');
+const rewardCount = document.querySelector('#rewardCount');
+const activeResidentName = document.querySelector('#activeResidentName');
+const actionHelp = document.querySelector('#actionHelp');
+const targetStatus = document.querySelector('#targetStatus');
+const cameraModeButton = document.querySelector('#cameraModeButton');
+const cameraModeLabel = document.querySelector('#cameraModeLabel');
+const cameraResetButton = document.querySelector('#cameraResetButton');
+const cameraNearButton = document.querySelector('#cameraNearButton');
+const cameraFarButton = document.querySelector('#cameraFarButton');
+const targetMarker = document.querySelector('#targetMarker');
+const targetMarkerName = document.querySelector('#targetMarkerName');
+const worldDistrict = document.querySelector('#worldDistrict');
+const residentProgress = createResidentProgress();
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color('#cfe5e3');
@@ -50,6 +76,15 @@ renderer.shadowMap.autoUpdate = !compactViewport;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
+if (import.meta.env.DEV) globalThis.__muuDebug = { renderer, scene };
+
+// A soft studio environment gives authored PBR materials a readable response
+// without replacing the warm, illustrated outdoor key light below. This is
+// especially important for tiny brass, enamel, glass and eye highlights.
+const pmremGenerator = new THREE.PMREMGenerator(renderer);
+scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), .04).texture;
+scene.environmentIntensity = .66;
+pmremGenerator.dispose();
 
 const hemi = new THREE.HemisphereLight('#fff8e8', '#799a85', 2.25);
 scene.add(hemi);
@@ -162,14 +197,140 @@ const C = {
 };
 
 const mats = {};
-const blenderTemplates = { cat: null, cow: null, goat: null, town: null };
+const blenderTemplates = { cat: null, cow: null, goat: null, town: null, heroProps: null, bakery: null };
 const environmentMaterials = { windows: new Set(), glows: new Set() };
+const surfaceTextureCache = new Map();
+let feltBumpTexture = null;
 const gltfLoader = new GLTFLoader();
+
+function createFeltBumpTexture() {
+  if (feltBumpTexture) return feltBumpTexture;
+  const size = 192;
+  const textureCanvas = document.createElement('canvas');
+  textureCanvas.width = textureCanvas.height = size;
+  const context = textureCanvas.getContext('2d');
+  context.fillStyle = '#858585';
+  context.fillRect(0, 0, size, size);
+  let seed = 77331;
+  const random = () => ((seed = seed * 48271 % 2147483647) - 1) / 2147483646;
+  for (let index = 0; index < 3400; index++) {
+    const value = 104 + Math.floor(random() * 72);
+    context.strokeStyle = `rgba(${value},${value},${value},${.12 + random() * .25})`;
+    context.lineWidth = .25 + random() * .65;
+    const x = random() * size;
+    const y = random() * size;
+    const length = .7 + random() * 2.8;
+    const angle = random() * Math.PI;
+    context.beginPath();
+    context.moveTo(x, y);
+    context.lineTo(x + Math.cos(angle) * length, y + Math.sin(angle) * length);
+    context.stroke();
+  }
+  feltBumpTexture = new THREE.CanvasTexture(textureCanvas);
+  feltBumpTexture.wrapS = feltBumpTexture.wrapT = THREE.RepeatWrapping;
+  feltBumpTexture.repeat.set(4, 4);
+  feltBumpTexture.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
+  return feltBumpTexture;
+}
+
+function createSurfaceTexture(kind) {
+  if (surfaceTextureCache.has(kind)) return surfaceTextureCache.get(kind);
+  const size = 256;
+  const textureCanvas = document.createElement('canvas');
+  textureCanvas.width = textureCanvas.height = size;
+  const context = textureCanvas.getContext('2d');
+  const textureBase = {
+    road: '#d8d7d1', sidewalk: '#f4f0e8', grass: '#dce8d8',
+    stucco: '#ebe7df', roof: '#ddd8cf',
+  };
+  context.fillStyle = textureBase[kind] || textureBase.grass;
+  context.fillRect(0, 0, size, size);
+  let seed = kind === 'road' ? 9187 : kind === 'sidewalk' ? 4513 : 7301;
+  const random = () => ((seed = seed * 16807 % 2147483647) - 1) / 2147483646;
+  const flecks = kind === 'road' ? 920 : kind === 'sidewalk' ? 430 : kind === 'stucco' ? 760 : kind === 'roof' ? 540 : 680;
+  for (let index = 0; index < flecks; index++) {
+    const light = random() > .48;
+    const alpha = (kind === 'road' ? .025 : .018) + random() * .055;
+    context.fillStyle = light ? `rgba(255,255,255,${alpha})` : `rgba(49,54,48,${alpha})`;
+    const radius = .35 + random() * (kind === 'grass' ? 1.3 : kind === 'stucco' ? .55 : .85);
+    context.beginPath();
+    context.ellipse(random() * size, random() * size, radius * 1.8, radius, random() * Math.PI, 0, Math.PI * 2);
+    context.fill();
+  }
+  if (kind === 'road') {
+    context.strokeStyle = 'rgba(65,67,62,.13)';
+    context.lineWidth = 1.15;
+    for (let crack = 0; crack < 7; crack++) {
+      let x = random() * size, y = random() * size;
+      context.beginPath(); context.moveTo(x, y);
+      for (let joint = 0; joint < 4; joint++) {
+        x += (random() - .5) * 22; y += 7 + random() * 13; context.lineTo(x, y);
+      }
+      context.stroke();
+    }
+  } else if (kind === 'sidewalk') {
+    context.strokeStyle = 'rgba(91,82,70,.13)';
+    context.lineWidth = 1.1;
+    for (let line = 0; line <= size; line += 64) {
+      context.beginPath(); context.moveTo(line, 0); context.lineTo(line, size); context.stroke();
+      context.beginPath(); context.moveTo(0, line); context.lineTo(size, line); context.stroke();
+    }
+    for (let row = 0; row < 4; row++) {
+      context.beginPath(); context.moveTo(32, row * 64); context.lineTo(32, row * 64 + 64); context.stroke();
+      context.beginPath(); context.moveTo(160, row * 64); context.lineTo(160, row * 64 + 64); context.stroke();
+    }
+  } else if (kind === 'roof') {
+    context.strokeStyle = 'rgba(64,54,47,.16)';
+    context.lineWidth = 1.25;
+    for (let row = 0; row <= size; row += 32) {
+      context.beginPath(); context.moveTo(0, row); context.lineTo(size, row); context.stroke();
+      const offset = (row / 32) % 2 ? 0 : 32;
+      for (let x = offset; x <= size; x += 64) {
+        context.beginPath(); context.moveTo(x, row); context.lineTo(x, row + 32); context.stroke();
+      }
+    }
+  } else if (kind === 'stucco') {
+    context.strokeStyle = 'rgba(75,66,58,.055)';
+    context.lineWidth = .7;
+    for (let scratch = 0; scratch < 48; scratch++) {
+      const x = random() * size, y = random() * size;
+      context.beginPath(); context.moveTo(x, y); context.lineTo(x + (random() - .5) * 8, y + 2 + random() * 7); context.stroke();
+    }
+  } else {
+    context.strokeStyle = 'rgba(56,105,62,.14)';
+    context.lineWidth = .8;
+    for (let blade = 0; blade < 220; blade++) {
+      const x = random() * size, y = random() * size;
+      context.beginPath(); context.moveTo(x, y); context.lineTo(x + (random() - .5) * 3, y - 2 - random() * 5); context.stroke();
+    }
+  }
+  const texture = new THREE.CanvasTexture(textureCanvas);
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+  const repeat = kind === 'grass' ? 7 : kind === 'stucco' ? 4 : kind === 'roof' ? 3 : 5;
+  texture.repeat.set(repeat, repeat);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.anisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
+  surfaceTextureCache.set(kind, texture);
+  return texture;
+}
+
 function mat(name, color) {
   if (!mats[name]) {
     const metallic = /lampPost|metal|canalRail|drain|manhole/i.test(name) ? .22 : 0;
     const roughness = /road|grass|sidewalk/i.test(name) ? .92 : /window|water/i.test(name) ? .28 : .76;
     mats[name] = new THREE.MeshStandardMaterial({ color, roughness, metalness: metallic });
+    const surfaceKind = /sidewalk|curb/i.test(name) ? 'sidewalk' : /road(?!Line)|street/i.test(name) ? 'road' : /grass/i.test(name) ? 'grass' : null;
+    if (surfaceKind) {
+      mats[name].map = createSurfaceTexture(surfaceKind);
+      mats[name].roughness = surfaceKind === 'road' ? .88 : .94;
+    }
+    const softCharacterSurface = /cat|cow|goat|cream|belly|cheek|beard|mofu|mochi|paw/i.test(name)
+      && !/ink|eye|nose|mouth|stripe|outline/i.test(name);
+    if (softCharacterSurface) {
+      mats[name].bumpMap = createFeltBumpTexture();
+      mats[name].bumpScale = .014;
+      mats[name].roughness = Math.max(.8, mats[name].roughness);
+    }
   }
   return mats[name];
 }
@@ -275,6 +436,17 @@ class SoundEngine {
     } else if (type === 'bellyPoke') {
       this.tone(285, .18, { type: 'triangle', gain: .1, slide: 162 });
       this.tone(505, .13, { type: 'sine', gain: .052, slide: 675, when: now + .045 });
+    } else if (type === 'pickup') {
+      this.tone(330, .18, { type: 'sine', gain: .075, slide: 720 });
+      this.tone(520, .12, { type: 'triangle', gain: .035, slide: 860, when: now + .035 });
+    } else if (type === 'toss') {
+      this.duckMusic();
+      this.tone(470, .24, { type: 'sine', gain: .08, slide: 980 });
+      this.noise(.12, .035, 1200);
+    } else if (type === 'land') {
+      this.noise(.16, .07 * intensity, 420);
+      this.tone(138, .2, { type: 'triangle', gain: .105 * intensity, slide: 72 });
+      this.tone(420, .1, { type: 'sine', gain: .035, slide: 310, when: now + .035 });
     } else if (type === 'goal') {
       [523, 659, 784, 1047].forEach((note, index) => this.tone(note, .3, { gain: .07, slide: note * 1.01, when: now + index * .1 }));
     }
@@ -358,12 +530,22 @@ function prepareBlenderVisual(visual) {
   visual.traverse(node => {
     if (!node.isMesh) return;
     const role = node.userData.role;
+    const materialRole = `${role || ''} ${node.userData.material_role || ''} ${node.material?.name || ''}`.toLowerCase();
+    const isGlass = role === 'glass' || /glass/.test(materialRole);
+    const isMetal = role === 'brass' || role === 'metal' || /brass|iron|metal|steel/.test(materialRole);
+    const isGlow = role === 'glow' || /glow|bulb|emission/.test(materialRole);
     const characterCaster = /^(body|head|leftEar|rightEar|earL|earR|hornL|hornR|footL|footR|tail)$/.test(node.name);
-    node.castShadow = role ? !['glass', 'glow', 'frame', 'trim', 'awning'].includes(role) : characterCaster;
-    node.receiveShadow = role !== 'glow';
+    node.castShadow = role || node.userData.material_role
+      ? !(isGlass || isGlow || ['frame', 'trim', 'awning'].includes(role))
+      : characterCaster;
+    node.receiveShadow = !isGlow;
     if (node.material) {
       node.material = node.material.clone();
-      node.material.roughness = Math.max(.72, node.material.roughness ?? .72);
+      const authoredRoughness = node.material.roughness ?? .72;
+      if (isGlass) node.material.roughness = Math.min(.24, authoredRoughness);
+      else if (isMetal) node.material.roughness = Math.min(.42, authoredRoughness);
+      else if (isGlow) node.material.roughness = Math.min(.5, authoredRoughness);
+      else node.material.roughness = Math.max(.68, authoredRoughness);
     }
   });
 }
@@ -383,17 +565,41 @@ function setupCatPokeTargets(target) {
   const model = target?.userData?.model;
   if (!model) return;
   target.userData.pokeTargets?.forEach(proxy => proxy.parent?.remove(proxy));
+  const profiles = {
+    cat: {
+      cheekL: [-.4, 1.82, -.99, .4, .34, .22],
+      cheekR: [.4, 1.82, -.99, .4, .34, .22],
+      belly: [0, .93, -.68, .54, .58, .25],
+    },
+    cow: {
+      cheekL: [-.5, 1.94, -.91, .48, .39, .28],
+      cheekR: [.5, 1.94, -.91, .48, .39, .28],
+      belly: [0, .98, -.88, .72, .72, .3],
+    },
+    goat: {
+      cheekL: [-.38, 2.03, -.89, .44, .37, .26],
+      cheekR: [.38, 2.03, -.89, .44, .37, .26],
+      belly: [0, 1.02, -.78, .69, .72, .3],
+    },
+  };
+  const profile = profiles[target.userData.type] || profiles.cat;
   const createProxy = (name, zone, position, scale) => {
-    const proxy = new THREE.Mesh(new THREE.SphereGeometry(1, 16, 12), pokeProxyMaterial);
+    const proxy = new THREE.Mesh(new THREE.SphereGeometry(1, 12, 8), pokeProxyMaterial);
     proxy.name = name; proxy.position.set(...position); proxy.scale.set(...scale);
-    proxy.userData.pokeZone = zone; proxy.castShadow = false; proxy.receiveShadow = false;
+    proxy.userData.pokeZone = zone;
+    proxy.userData.characterTarget = target;
+    proxy.castShadow = false; proxy.receiveShadow = false;
     model.add(proxy);
     return proxy;
   };
-  const mobileBoost = compactViewport ? 1.18 : 1;
-  const cheekL = createProxy('pokeCheekL','cheekL',[-.4,1.82,-.99],[.4*mobileBoost,.34*mobileBoost,.22]);
-  const cheekR = createProxy('pokeCheekR','cheekR',[.4,1.82,-.99],[.4*mobileBoost,.34*mobileBoost,.22]);
-  const belly = createProxy('pokeBelly','belly',[0,.93,-.68],[.54*mobileBoost,.58*mobileBoost,.25]);
+  const mobileBoost = compactViewport ? 1.36 : 1;
+  const makeZone = (zone) => {
+    const [x, y, z, sx, sy, sz] = profile[zone];
+    return createProxy(`poke-${target.userData.type}-${zone}`, zone, [x, y, z], [sx * mobileBoost, sy * mobileBoost, sz]);
+  };
+  const cheekL = makeZone('cheekL');
+  const cheekR = makeZone('cheekR');
+  const belly = makeZone('belly');
   target.userData.pokeTargets = [cheekL,cheekR,belly];
 }
 
@@ -421,6 +627,46 @@ function hydrateCharacter(target, template, type) {
   visual.name = `blender-${type}`;
   visual.position.set(0, 0, 0); visual.rotation.set(0, 0, 0); visual.scale.set(1, 1, 1);
   prepareBlenderVisual(visual);
+  // Blender exports materials as double-sided unless backface culling is
+  // explicitly authored. On layered cheeks/body blobs that can expose inner
+  // shells during a close camera cut and read as a translucent afterimage.
+  // Character skins are all closed meshes, so a strict opaque front face is
+  // both correct and visually cleaner; ink outlines add their own BackSide pass.
+  visual.traverse(node => {
+    if (!node.isMesh || !node.material) return;
+    const sourceMaterials = Array.isArray(node.material) ? node.material : [node.material];
+    const materials = sourceMaterials.map(source => {
+      const materialName = `${source.name || ''} ${node.name || ''}`;
+      const softSurface = !/ink|eye|spark|pupil|nose|mouth|brow|whisker|outline|cane|horn/i.test(materialName);
+      const glossyFeature = /eye|iris|pupil|spark|nose/i.test(materialName);
+      const material = new THREE.MeshPhysicalMaterial({
+        name: source.name,
+        color: source.color?.clone() || new THREE.Color('#ffffff'),
+        roughness: softSurface ? Math.max(.8, source.roughness ?? .72) : source.roughness ?? .72,
+        metalness: source.metalness ?? 0,
+        emissive: source.emissive?.clone() || new THREE.Color('#000000'),
+        emissiveIntensity: source.emissiveIntensity ?? 1,
+        sheen: softSurface ? Math.max(.22, source.sheen ?? 0) : source.sheen ?? 0,
+        sheenRoughness: source.sheenRoughness ?? .92,
+        sheenColor: source.sheenColor?.clone() || (softSurface ? new THREE.Color('#fff1dc') : new THREE.Color('#000000')),
+        clearcoat: softSurface ? Math.max(.015, source.clearcoat ?? 0) : Math.max(source.clearcoat ?? 0, glossyFeature ? .34 : 0),
+        clearcoatRoughness: source.clearcoatRoughness ?? (glossyFeature ? .16 : .32),
+        ior: source.ior ?? 1.48,
+        specularIntensity: source.specularIntensity ?? 1,
+        bumpMap: softSurface ? createFeltBumpTexture() : null,
+        bumpScale: softSurface ? .012 : 0,
+      });
+      material.side = THREE.FrontSide;
+      material.transparent = false;
+      material.opacity = 1;
+      material.depthTest = true;
+      material.depthWrite = true;
+      material.blending = THREE.NormalBlending;
+      material.needsUpdate = true;
+      return material;
+    });
+    node.material = Array.isArray(node.material) ? materials : materials[0];
+  });
 
   const required = type === 'cat'
     ? ['body','belly','head','leftEar','rightEar','innerL','innerR','maskL','maskR','cheekL','cheekR','eyeL','eyeR','eyeSparkL','eyeSparkR','eyeSparkL2','eyeSparkR2','browL','browR','nose','mouthL','mouthR','pout','armL','armR','pawPadL','pawPadR','footL','footR','tail','tailPivot']
@@ -434,6 +680,9 @@ function hydrateCharacter(target, template, type) {
   if (oldModel) target.remove(oldModel);
   target.add(visual);
   Object.assign(target.userData, refs, { model: visual, blender: true });
+  ['belly','eyeL','eyeR','cheekL','cheekR','browL','browR','nose','mouthL','mouthR','pout','footL','footR','tail','tailPivot'].forEach(name => {
+    target.userData[name] ||= visual.getObjectByName(name);
+  });
 
   if (type === 'cat') {
     target.userData.frustrationDropL = visual.getObjectByName('frustrationDropL') || mesh(geo.sphereLow, mat('frustrationDrop', '#9ed7df'), [-.48, 1.99, -.99], [.038, .085, .025], visual, false);
@@ -454,28 +703,61 @@ function hydrateCharacter(target, template, type) {
     ['body','head','hornL','hornR','earL','earR','armL','armR'].forEach(name => addInkOutline(target.userData[name], 1.024));
     visual.traverse(node => { if (node.isMesh && /^(beardPuff|browPuff)/.test(node.name)) addInkOutline(node, 1.013); });
   }
+  if (type !== 'cat') setupCatPokeTargets(target);
   captureRestPose(target.userData);
   return true;
 }
 
 function applyBlenderBuilding(group) {
   const spec = group?.userData?.buildingSpec;
-  if (!spec || !blenderTemplates.town || group.userData.blenderApplied) return false;
+  if (!spec || group.userData.blenderApplied) return false;
   const templateName = spec.variant === 'goal' ? 'building_goal' : `building_${spec.variant}`;
-  const source = blenderTemplates.town.getObjectByName(templateName);
+  const heroBakery = spec.variant === 'goal' && spec.themeId === 'bakery'
+    ? blenderTemplates.bakery?.getObjectByName('komugi_bakery')
+    : null;
+  const source = heroBakery || blenderTemplates.town?.getObjectByName(templateName);
   if (!source) return false;
   const building = source.clone(true);
   prepareBlenderVisual(building);
   building.position.set(0, 0, 0); building.rotation.set(0, 0, 0);
-  const baseWidth = source.userData.base_width || 4.6;
-  const baseHeight = source.userData.base_height || 5.5;
-  const baseDepth = source.userData.base_depth || 4.2;
-  building.scale.set(spec.w / baseWidth, spec.h / baseHeight, spec.d / baseDepth);
+  if (heroBakery) {
+    const bounds = new THREE.Box3().setFromObject(building);
+    const size = bounds.getSize(new THREE.Vector3());
+    const center = bounds.getCenter(new THREE.Vector3());
+    const scale = spec.w / Math.max(size.x, .001);
+    building.scale.setScalar(scale);
+    building.position.set(-center.x * scale, -bounds.min.y * scale, -center.z * scale);
+    if (group.userData.cameraBlocker) {
+      group.userData.cameraBlocker.halfX = size.x * scale * .5 + .38;
+      group.userData.cameraBlocker.halfZ = size.z * scale * .5 + .38;
+      group.userData.cameraBlocker.height = size.y * scale + .55;
+    }
+  } else {
+    const baseWidth = source.userData.base_width || 4.6;
+    const baseHeight = source.userData.base_height || 5.5;
+    const baseDepth = source.userData.base_depth || 4.2;
+    building.scale.set(spec.w / baseWidth, spec.h / baseHeight, spec.d / baseDepth);
+  }
   building.traverse(node => {
     if (!node.isMesh || !node.material) return;
     const role = node.userData.role;
-    if (role === 'wall') node.material.color.set(spec.color);
-    else if (role === 'roof') node.material.color.set(spec.roof);
+    const signature = `${node.name} ${node.material.name} ${node.userData.material_role || ''}`.toLowerCase();
+    if (heroBakery && /glass|window/.test(signature)) {
+      node.material.emissive = new THREE.Color('#ffd79b');
+      node.material.emissiveIntensity = 0;
+      environmentMaterials.windows.add(node.material);
+    }
+    if (heroBakery) return;
+    if (role === 'wall') {
+      node.material.color.set(spec.color);
+      node.material.map = createSurfaceTexture('stucco');
+      node.material.bumpMap = node.material.map; node.material.bumpScale = .012;
+    }
+    else if (role === 'roof') {
+      node.material.color.set(spec.roof);
+      node.material.map = createSurfaceTexture('roof');
+      node.material.bumpMap = node.material.map; node.material.bumpScale = .02;
+    }
     else if (role === 'awning') node.material.color.set(spec.accent);
     else if (role === 'glass') {
       node.material.color.set('#8ebdc4');
@@ -483,7 +765,10 @@ function applyBlenderBuilding(group) {
       node.material.emissiveIntensity = 0;
       environmentMaterials.windows.add(node.material);
     }
+    if (role === 'wall' || role === 'roof') node.material.needsUpdate = true;
   });
+  shareMaterialsByName(building);
+  mergeStaticPropByMaterial(building, compactViewport);
   group.clear(); group.add(building); group.userData.blenderApplied = true;
   return true;
 }
@@ -508,6 +793,90 @@ function applyBlenderTownProp(group) {
     }
     else if (role === 'lantern' && spec.lantern) node.material.color.set(spec.lantern);
   });
+  shareMaterialsByName(prop);
+  mergeStaticPropByMaterial(prop, compactViewport);
+  group.clear(); group.add(prop); group.userData.blenderApplied = true;
+  return true;
+}
+
+function getHeroPropTemplate(assetId) {
+  if (!blenderTemplates.heroProps) return null;
+  const named = blenderTemplates.heroProps.getObjectByName(assetId);
+  if (named) return named;
+  let match = null;
+  blenderTemplates.heroProps.traverse(node => {
+    if (!match && node.userData.asset_id === assetId) match = node;
+  });
+  return match;
+}
+
+function shareMaterialsByName(root) {
+  const sharedMaterials = new Map();
+  root.traverse(node => {
+    if (!node.isMesh || Array.isArray(node.material)) return;
+    const key = node.material.name || node.material.uuid;
+    if (sharedMaterials.has(key)) node.material = sharedMaterials.get(key);
+    else sharedMaterials.set(key, node.material);
+  });
+  return sharedMaterials;
+}
+
+function mergeStaticPropByMaterial(root, omitMicroDetails = false) {
+  root.updateMatrixWorld(true);
+  const inverseRoot = new THREE.Matrix4().copy(root.matrixWorld).invert();
+  const buckets = new Map();
+  root.traverse(node => {
+    if (!node.isMesh || Array.isArray(node.material)) return;
+    const micro = node.userData.detail_tier === 'micro';
+    // Wheel spokes remain structural at every tier; paint chips, crumbs and
+    // similar sub-pixel story marks can disappear on compact displays.
+    if (omitMicroDetails && micro && !/spoke/i.test(node.name)) return;
+    const attributes = Object.keys(node.geometry.attributes).sort().join(',');
+    const key = `${node.material.uuid}|${attributes}|${node.geometry.index ? 'i' : 'n'}`;
+    if (!buckets.has(key)) buckets.set(key, { material: node.material, geometries: [] });
+    const localMatrix = new THREE.Matrix4().multiplyMatrices(inverseRoot, node.matrixWorld);
+    buckets.get(key).geometries.push(node.geometry.clone().applyMatrix4(localMatrix));
+  });
+  const optimized = new THREE.Group();
+  optimized.name = `${root.name}-runtime-merged`;
+  buckets.forEach(({ material, geometries }) => {
+    const geometry = geometries.length === 1 ? geometries[0] : mergeGeometries(geometries, false);
+    if (!geometry) return;
+    const merged = new THREE.Mesh(geometry, material);
+    merged.name = `merged-${material.name || 'material'}`;
+    merged.castShadow = !/glass|glow|bulb/i.test(material.name || '');
+    merged.receiveShadow = !/glow|bulb/i.test(material.name || '');
+    optimized.add(merged);
+  });
+  root.clear();
+  root.add(optimized);
+}
+
+function applyHeroProp(group) {
+  const spec = group?.userData?.heroProp;
+  if (!spec || group.userData.blenderApplied) return false;
+  const source = getHeroPropTemplate(spec.assetId);
+  if (!source) return false;
+  const prop = source.clone(true);
+  prop.name = `hero-${spec.assetId}`;
+  prop.position.set(0, 0, 0); prop.rotation.set(0, 0, 0); prop.scale.set(1, 1, 1);
+  prepareBlenderVisual(prop);
+  shareMaterialsByName(prop);
+  prop.traverse(node => {
+    if (!node.isMesh || !node.material) return;
+    const signature = `${node.name} ${node.material.name} ${node.userData.material_role || ''}`.toLowerCase();
+    if (/glow|bulb/.test(signature)) {
+      node.material.emissive = new THREE.Color(spec.glow || '#ffd285');
+      node.material.emissiveIntensity = .12;
+      environmentMaterials.glows.add(node.material);
+    }
+    if (/glass/.test(signature)) {
+      node.material.envMapIntensity = 1.15;
+      node.material.clearcoat = Math.max(node.material.clearcoat || 0, .22);
+      node.material.clearcoatRoughness = .28;
+    }
+  });
+  mergeStaticPropByMaterial(prop, compactViewport);
   group.clear(); group.add(prop); group.userData.blenderApplied = true;
   return true;
 }
@@ -608,6 +977,25 @@ function createCat() {
   const pout = mesh(new THREE.TorusGeometry(.095, .025, 8, 18, Math.PI), mat('ink', C.ink), [0, 1.68, -.925], [1, .8, 1], model);
   pout.visible = false;
 
+  // Fine whiskers and muzzle dots bring the runtime model closer to the
+  // illustrated turnaround while preserving a touch-friendly round silhouette.
+  const whiskers = [];
+  [-1, 1].forEach(side => {
+    [0, 1].forEach(row => {
+      const start = new THREE.Vector3(side * .46, 1.83 - row * .13, -.87);
+      const middle = new THREE.Vector3(side * .69, 1.87 - row * .17, -.91);
+      const end = new THREE.Vector3(side * (.91 + row * .035), 1.91 - row * .22, -.84);
+      const whisker = mesh(
+        new THREE.TubeGeometry(new THREE.CatmullRomCurve3([start, middle, end]), 12, .011, 5, false),
+        mat('ink', C.ink), [0, 0, 0], null, model, false,
+      );
+      whiskers.push(whisker);
+    });
+    for (let dot = 0; dot < 3; dot++) {
+      mesh(geo.sphereLow, mat('ink', C.ink), [side * (.31 + dot * .055), 1.78 - (dot % 2) * .055, -.92], [.015, .015, .009], model, false);
+    }
+  });
+
   // Three forehead stripes make the silhouette read as a cat from every angle.
   const stripeMat = mat('catStripe', '#dc824b');
   const stripes = [-.25, 0, .25].map((x, i) => {
@@ -644,7 +1032,7 @@ function createCat() {
     type: 'cat', model, body, belly, head, leftEar, rightEar, innerL, innerR,
     maskL, maskR, cheekL, cheekR, frustrationDropL, frustrationDropR, huffCloud, eyeL, eyeR, eyeSparkL, eyeSparkR, eyeSparkL2, eyeSparkR2,
     browL, browR, nose, mouthL, mouthR, pout, stripes, armL, armR, pawPadL, pawPadR,
-    footL, footR, tail, tailPivot, backStripes, rumpLine, angry: 0, radius: .69, baseScale: .86
+    footL, footR, tail, tailPivot, backStripes, rumpLine, whiskers, angry: 0, radius: .69, baseScale: .86
   };
   captureRestPose(g.userData);
   g.scale.setScalar(.86);
@@ -673,9 +1061,17 @@ function createCow() {
   addCowSpot(model, [-.77, .75, -.55], [.36, .42, .12], -.3);
   const cheekL = mesh(geo.sphere, mat('pink', C.pink), [-.5, 1.93, -.73], [.42, .35, .17], model);
   const cheekR = mesh(geo.sphere, mat('pink', C.pink), [.5, 1.93, -.73], [.42, .35, .17], model);
-  const eyeL = createEye(model, -.28, 2.17, -.73, .74);
-  const eyeR = createEye(model, .28, 2.17, -.73, .74);
+  const eyeL = createEye(model, -.28, 2.17, -.76, .88);
+  const eyeR = createEye(model, .28, 2.17, -.76, .88);
+  const browL = createBrow(model, -.3, 2.39, -.77, false);
+  const browR = createBrow(model, .3, 2.39, -.77, false);
+  browL.scale.set(.72, .72, .58); browR.scale.set(.72, .72, .58);
   const nose = mesh(geo.sphere, mat('ink', C.ink), [0, 1.93, -.87], [.06, .045, .04], model);
+  const mouthL = mesh(new THREE.TorusGeometry(.075, .016, 7, 16, Math.PI), mat('ink', C.ink), [-.066, 1.855, -.872], [1, .62, 1], model);
+  const mouthR = mesh(new THREE.TorusGeometry(.075, .016, 7, 16, Math.PI), mat('ink', C.ink), [.066, 1.855, -.872], [1, .62, 1], model);
+  mouthL.rotation.z = Math.PI; mouthR.rotation.z = Math.PI;
+  const pout = mesh(new THREE.TorusGeometry(.092, .022, 8, 18, Math.PI), mat('ink', C.ink), [0, 1.82, -.885], [1, .76, 1], model);
+  pout.visible = false;
   const armL = mesh(new THREE.CapsuleGeometry(.11, .2, 5, 8), mat('cowWhite', C.white), [-.54, 1.37, -.86], [1, 1, 1], model);
   const armR = mesh(new THREE.CapsuleGeometry(.11, .2, 5, 8), mat('cowWhite', C.white), [.54, 1.37, -.86], [1, 1, 1], model);
   armL.rotation.z = -.55; armR.rotation.z = .55;
@@ -684,7 +1080,11 @@ function createCow() {
   const tail = mesh(new THREE.TorusGeometry(.37, .09, 8, 18, Math.PI * 1.2), mat('cowWhite', C.white), [.93, .72, .35], [1, 1, 1], model);
   tail.rotation.set(Math.PI / 2, 0, -.8);
   [body, head, earL, earR, armL, armR, footL, footR, tail].forEach(part => addInkOutline(part, part === tail ? 1.1 : 1.032));
-  g.userData = { type: 'cow', model, body, head, earL, earR, armL, armR, cheekL, cheekR, tail, radius: 1.18, baseScale: .78 };
+  g.userData = {
+    type: 'cow', model, body, belly, head, earL, earR, armL, armR, cheekL, cheekR,
+    eyeL, eyeR, browL, browR, nose, mouthL, mouthR, pout, footL, footR, tail,
+    radius: 1.18, baseScale: .78
+  };
   captureRestPose(g.userData);
   g.scale.setScalar(.78);
   if (blenderTemplates.cow) hydrateCharacter(g, blenderTemplates.cow, 'cow');
@@ -705,8 +1105,17 @@ function createGoat() {
   earL.rotation.z = -.4; earR.rotation.z = .4;
   const browCloudL = mesh(geo.sphere, mat('goatFur', C.goatLight), [-.32, 2.39, -.67], [.31, .15, .11], model);
   const browCloudR = mesh(geo.sphere, mat('goatFur', C.goatLight), [.32, 2.39, -.67], [.31, .15, .11], model);
-  createEye(model, -.3, 2.15, -.75, .72); createEye(model, .3, 2.15, -.75, .72);
+  const eyeL = createEye(model, -.3, 2.15, -.77, .84);
+  const eyeR = createEye(model, .3, 2.15, -.77, .84);
+  const browL = createBrow(model, -.31, 2.39, -.78, false);
+  const browR = createBrow(model, .31, 2.39, -.78, false);
+  browL.scale.set(.68, .68, .58); browR.scale.set(.68, .68, .58);
   const nose = mesh(geo.sphere, mat('ink', C.ink), [0, 1.96, -.86], [.09, .06, .05], model);
+  const mouthL = mesh(new THREE.TorusGeometry(.09, .018, 8, 18, Math.PI), mat('ink', C.ink), [-.08, 1.87, -.86], [1, .7, 1], model);
+  const mouthR = mesh(new THREE.TorusGeometry(.09, .018, 8, 18, Math.PI), mat('ink', C.ink), [.08, 1.87, -.86], [1, .7, 1], model);
+  mouthL.rotation.z = Math.PI; mouthR.rotation.z = Math.PI;
+  const pout = mesh(new THREE.TorusGeometry(.1, .024, 8, 18, Math.PI), mat('ink', C.ink), [0, 1.83, -.875], [1, .8, 1], model);
+  pout.visible = false;
   const beard = new THREE.Group();
   model.add(beard);
   [[-.38,1.75],[0,1.66],[.38,1.75],[-.25,1.4],[.25,1.4],[0,1.17]].forEach(([x,y], i) => {
@@ -723,7 +1132,11 @@ function createGoat() {
   hook.rotation.z = Math.PI / 2;
   [body, head, hornL, hornR, earL, earR, armL, armR, footL, footR].forEach(part => addInkOutline(part, 1.032));
   beard.children.filter(child => child.isMesh).forEach(part => addInkOutline(part, 1.025));
-  g.userData = { type: 'goat', model, body, head, beard, hornL, hornR, earL, earR, armL, armR, cane, radius: 1.08, baseScale: .76 };
+  g.userData = {
+    type: 'goat', model, body, head, beard, browCloudL, browCloudR, hornL, hornR,
+    earL, earR, eyeL, eyeR, browL, browR, nose, mouthL, mouthR, pout,
+    armL, armR, footL, footR, cane, radius: 1.08, baseScale: .76
+  };
   captureRestPose(g.userData);
   g.scale.setScalar(.76);
   if (blenderTemplates.goat) hydrateCharacter(g, blenderTemplates.goat, 'goat');
@@ -773,19 +1186,19 @@ function createObstacle(type, ghost = false) {
 
 const STAGE_THEMES = [
   {
-    id: 'bakery', number: '01', name: 'パン屋への道', destination: 'こむぎパン店', mission: 'にぼしを守れ！', hint: '3回以上むっとさせよう', sky: '#cfe5e3', fog: '#cfe5e3', dayStart: .265,
+    id: 'bakery', number: '01', name: 'パン屋への道', district: 'むぎの坂商店街', lore: '焼きたての香りで、みんなが早起きする坂道。', destination: 'こむぎパン店', mission: 'にぼしを守れ！', hint: '3回以上むっとさせよう', sky: '#cfe5e3', fog: '#cfe5e3', dayStart: .265,
     grass: '#91b991', road: '#9b9a91', sidewalk: '#ded3c0', curb: '#f0e5d1', accent: '#f2c36a',
     buildings: ['#d5a77e', '#edd49f', '#b8c99a', '#c6a6a0', '#e7c697', '#a5c4c4'],
     roofs: ['#8c6650', '#bd785a', '#779074', '#765d5a', '#b87054', '#607e7c'], goal: '#e8b18b', goalRoof: '#9d6451'
   },
   {
-    id: 'canal', number: '02', name: '水辺のより道', destination: '運河の魚市場', mission: '橋まで足止め！', hint: 'うるうるむぅを解放しよう', sky: '#c9e5ed', fog: '#c9e5ed', dayStart: .46,
+    id: 'canal', number: '02', name: '水辺のより道', district: 'しずく運河通り', lore: '午後になると魚屋のベルと水音が重なる通り。', destination: '運河の魚市場', mission: '橋まで足止め！', hint: 'うるうるむぅを解放しよう', sky: '#c9e5ed', fog: '#c9e5ed', dayStart: .46,
     grass: '#88b6a2', road: '#929b9c', sidewalk: '#d8ddd4', curb: '#f4eee0', accent: '#6eb7c6',
     buildings: ['#94b8c5', '#f1c990', '#b7cda8', '#d7aab2', '#a9c7d4', '#ead7aa'],
     roofs: ['#5d7c88', '#ad7657', '#6f8b6f', '#8d6671', '#688895', '#a88560'], goal: '#9bc6cf', goalRoof: '#5d7c88'
   },
   {
-    id: 'festival', number: '03', name: '夕暮れおまつり', destination: 'ねこ神社の屋台', mission: '屋台を守れ！', hint: 'むぅ度90で限界ぷくぷく', sky: '#edc7b5', fog: '#edc7b5', dayStart: .69,
+    id: 'festival', number: '03', name: '夕暮れおまつり', district: 'ねこ神社前', lore: '日暮れに提灯を灯し、仲直りのおやつを分ける広場。', destination: 'ねこ神社の屋台', mission: '屋台を守れ！', hint: 'むぅ度90で限界ぷくぷく', sky: '#edc7b5', fog: '#edc7b5', dayStart: .69,
     grass: '#809d73', road: '#8d8680', sidewalk: '#d5c1a9', curb: '#f5dfc3', accent: '#ef775e',
     buildings: ['#d87967', '#e1a45f', '#8fac91', '#b88a9f', '#d6b568', '#7ea2a3'],
     roofs: ['#744d45', '#8d5f42', '#506e56', '#6e4e60', '#886d3c', '#4f7071'], goal: '#dc806b', goalRoof: '#744d45'
@@ -806,6 +1219,13 @@ function createTree(x, z, scale = 1, parent = scene, theme = STAGE_THEMES[0]) {
   mesh(geo.sphereLow, mat(`tree-${theme.id}`, treeColor), [0, 2.15, 0], [1.08, 1.27, 1.08], g);
   mesh(geo.sphereLow, mat(`treeLight-${theme.id}`, new THREE.Color(treeColor).offsetHSL(.02, .02, .08)), [-.45, 2.23, .15], [.7, .82, .7], g);
   g.userData.townProp = { name: 'tree', leaf: treeColor };
+  g.userData.cameraBlocker = {
+    x, z,
+    halfX: 1.35 * scale + .22,
+    halfZ: 1.35 * scale + .22,
+    height: 3.55 * scale,
+  };
+  parent.userData.cameraBlockers?.push(g.userData.cameraBlocker);
   applyBlenderTownProp(g);
   g.position.set(x, 0, z); g.scale.setScalar(scale); parent.add(g);
   return g;
@@ -818,8 +1238,21 @@ function createBuilding({ x, z, w, h, d, color, roof, sign, side = 'left', varia
   const body = roundedBox(w, h, d, .16, color, g, [0, h / 2, 0]);
   body.receiveShadow = true;
   mesh(geo.cube, mat(`roof-${roof}`, roof), [0, h + .14, 0], [w + .22, .28, d + .22], g);
+  if (variant === 'd') {
+    const hip = mesh(new THREE.ConeGeometry(1, 1, 4), mat(`roofHip-${roof}`, roof), [0, h + .63, 0], [w * .69, .92, d * .69], g);
+    hip.rotation.y = Math.PI / 4;
+    roundedBox(1.05, .76, .28, .11, color, g, [0, h + .48, d * .51]);
+  } else if (variant === 'e') {
+    roundedBox(w * .68, .42, d * .68, .13, roof, g, [0, h + .52, 0]);
+    mesh(geo.cylinder, mat(`tower-${color}`, color), [0, h + 1.22, 0], [.55, 1.15, .55], g);
+    const towerRoof = mesh(new THREE.ConeGeometry(.76, .7, 12), mat(`towerRoof-${roof}`, roof), [0, h + 2.12, 0], null, g);
+    towerRoof.rotation.y = Math.PI / 12;
+  }
   const frontZ = side === 'end' ? d / 2 + .03 : (side === 'left' ? d / 2 + .03 : d / 2 + .03);
   const windowMat = mat(`windows-${theme.id}`, theme.id === 'festival' ? '#f6d28f' : '#b9d9d4');
+  windowMat.emissive = new THREE.Color('#ffd79b');
+  windowMat.emissiveIntensity = 0;
+  environmentMaterials.windows.add(windowMat);
   const frameMat = mat(`frames-${theme.id}`, '#fff3dc');
   const cols = Math.max(2, Math.floor(w / 1.5));
   const floors = Math.max(1, Math.floor(h / 1.6));
@@ -840,7 +1273,14 @@ function createBuilding({ x, z, w, h, d, color, roof, sign, side = 'left', varia
       mesh(geo.cube, mat(`awningRed-${theme.id}`, theme.accent), [xStripe, awningY, frontZ + .27], [.25, .2, .52], g);
     }
   }
-  g.userData.buildingSpec = { w, h, d, color, roof, accent: theme.accent, variant };
+  g.userData.buildingSpec = { w, h, d, color, roof, accent: theme.accent, variant, themeId: theme.id };
+  const swappedAxes = side !== 'end';
+  g.userData.cameraBlocker = {
+    x, z, halfX: (swappedAxes ? d : w) * .5 + .28,
+    halfZ: (swappedAxes ? w : d) * .5 + .28,
+    height: h + 2.1,
+  };
+  parent.userData.cameraBlockers?.push(g.userData.cameraBlocker);
   applyBlenderBuilding(g);
   parent.add(g);
   return g;
@@ -859,8 +1299,11 @@ function createBench(x, z, rotation, parent, theme) {
 function createCloud(x, y, z, scale, parent, phaseOffset = 0) {
   const cloud = new THREE.Group();
   cloud.position.set(x, y, z); cloud.scale.setScalar(scale); cloud.userData.phase = phaseOffset;
-  const cloudMaterial = mat('livingCloud', '#fff8e9');
+  // Each cloud needs its own opacity: free cameras can climb into the cloud
+  // layer, where a shared material would turn the entire sky opaque at once.
+  const cloudMaterial = mat('livingCloud', '#fff8e9').clone();
   cloudMaterial.transparent = true; cloudMaterial.opacity = .62; cloudMaterial.depthWrite = false;
+  cloud.userData.material = cloudMaterial;
   [[0,0,0,1.05],[.9,.05,.02,.76],[-.86,-.02,.03,.68],[.2,.28,.04,.7],[-.28,.22,.02,.58]].forEach(([cx,cy,cz,size]) => {
     const puff = mesh(geo.sphereLow, cloudMaterial, [cx,cy,cz], [size,size*.62,size*.55], cloud, false);
     puff.receiveShadow = false;
@@ -883,6 +1326,103 @@ function createFlowerPlanter(x, z, rotation, parent, theme, phaseOffset = 0) {
     planter.userData.stems.push(stem);
   });
   return planter;
+}
+
+function createTownLandmark(name, x, z, rotation, scale, parent, theme) {
+  const group = new THREE.Group();
+  group.position.set(x, 0, z);
+  group.rotation.y = rotation;
+  group.scale.setScalar(scale);
+  group.userData.townProp = { name, leaf: '#5f9364', glow: '#ffe2a0', lantern: theme.accent };
+  parent.add(group);
+
+  // Lightweight fallbacks remain visible until the authored town GLB arrives.
+  if (name === 'planter') {
+    roundedBox(1.45, .48, .58, .12, '#a06e52', group, [0, .25, 0]);
+    [-.44, 0, .44].forEach((px, index) => {
+      mesh(geo.cylinder, mat(`landmarkLeaf-${theme.id}`, '#5f9364'), [px, .67, 0], [.035, .44, .035], group);
+      mesh(geo.sphereLow, mat(`landmarkFlower-${theme.id}`, index % 2 ? theme.accent : '#fff0b8'), [px, .94, 0], [.16, .16, .12], group);
+    });
+  } else if (name === 'sign') {
+    mesh(geo.cylinder, mat('wayfindingPost', '#765a48'), [0, .8, 0], [.065, 1.6, .065], group);
+    roundedBox(1.2, .5, .16, .1, theme.accent, group, [0, 1.48, 0]);
+    mesh(geo.sphereLow, mat('wayfindingPaw', '#fff0cb'), [0, 1.49, -.1], [.14, .14, .035], group, false);
+  } else if (name === 'reward_kiosk') {
+    roundedBox(2.3, 1.1, 1.35, .18, '#f0c58d', group, [0, .58, 0]);
+    roundedBox(2.7, .24, 1.75, .14, theme.accent, group, [0, 1.7, 0]);
+    roundedBox(2.5, .16, 1.15, .08, '#fff1d5', group, [0, 1.15, -.12]);
+    [-.5, 0, .5].forEach((px, index) => mesh(geo.sphereLow, mat(`treatJar-${index}`, index === 1 ? '#f3ae88' : '#fff4de'), [px, 1.38, -.22], [.2, .27, .2], group));
+  } else if (name === 'picnic') {
+    roundedBox(2.35, .06, 1.65, .08, theme.accent, group, [0, .045, 0]);
+    roundedBox(.7, .52, .62, .12, '#b77a50', group, [.2, .32, 0]);
+    mesh(new THREE.TorusGeometry(.27, .045, 8, 18, Math.PI), mat('basketHandle', '#80543d'), [.2, .7, 0], [1, 1, 1], group);
+  } else if (name === 'vending') {
+    roundedBox(1.25, 2.05, .82, .16, theme.id === 'canal' ? '#67a6ad' : '#e27965', group, [0, 1.03, 0]);
+    roundedBox(.82, .96, .06, .08, '#bfe0dc', group, [-.1, 1.34, -.44]);
+    for (let row = 0; row < 3; row++) for (let col = 0; col < 3; col++) {
+      mesh(geo.cylinder, mat(`vendingCan-${row}-${col}`, (row + col) % 2 ? '#f4c76f' : '#f08373'), [-.34 + col * .24, 1.62 - row * .26, -.51], [.055, .12, .055], group, false);
+    }
+    roundedBox(.55, .17, .07, .05, '#4f5753', group, [.12, .43, -.45]);
+    const vendingGlow = mesh(geo.sphereLow, mat(`vendingGlow-${theme.id}`, '#ffe4a0'), [.42, 1.43, -.49], [.06, .06, .025], group, false);
+    vendingGlow.material.emissive = new THREE.Color('#ffd18b'); environmentMaterials.glows.add(vendingGlow.material);
+  } else if (name === 'bicycle') {
+    const wheelMaterial = mat(`bikeMetal-${theme.id}`, '#4e5551');
+    for (const wheelX of [-.58, .58]) {
+      mesh(new THREE.TorusGeometry(.37, .035, 8, 28), wheelMaterial, [wheelX, .43, 0], null, group);
+      for (let spoke = 0; spoke < 8; spoke++) {
+        const angle = spoke / 8 * Math.PI * 2;
+        const spokeMesh = mesh(geo.cylinder, wheelMaterial, [wheelX + Math.cos(angle) * .17, .43 + Math.sin(angle) * .17, 0], [.009, .34, .009], group, false);
+        spokeMesh.rotation.z = angle - Math.PI / 2;
+      }
+    }
+    const bikeFrame = mat(`bikeFrame-${theme.id}`, theme.accent);
+    const framePoints = [[-.42,.48],[0,.92],[.34,.48],[-.42,.48]];
+    for (let i = 0; i < framePoints.length - 1; i++) {
+      const [ax, ay] = framePoints[i], [bx, by] = framePoints[i + 1];
+      const frame = mesh(geo.cylinder, bikeFrame, [(ax + bx) / 2, (ay + by) / 2, 0], [.03, Math.hypot(bx - ax, by - ay), .03], group);
+      frame.rotation.z = Math.atan2(ay - by, bx - ax) + Math.PI / 2;
+    }
+    roundedBox(.38, .08, .17, .05, '#7c5b45', group, [-.12, 1.2, 0]);
+  } else if (name === 'hydrant') {
+    const hydrantMaterial = mat(`hydrant-${theme.id}`, '#d75f4e');
+    mesh(geo.cylinder, hydrantMaterial, [0, .5, 0], [.23, .78, .23], group);
+    mesh(geo.cylinder, hydrantMaterial, [0, .94, 0], [.32, .16, .32], group);
+    mesh(new THREE.SphereGeometry(1, 18, 9, 0, Math.PI * 2, 0, Math.PI / 2), hydrantMaterial, [0, 1.02, 0], [.27, .27, .27], group);
+    for (const side of [-1, 1]) mesh(geo.cylinder, mat('hydrantMetal', '#615f58'), [side * .3, .6, 0], [.13, .18, .13], group).rotation.z = Math.PI / 2;
+  } else if (name === 'street_clock') {
+    const clockMetal = mat(`clockMetal-${theme.id}`, '#585b56');
+    mesh(geo.cylinder, clockMetal, [0, 1.3, 0], [.065, 2.6, .065], group);
+    const clockCase = mesh(geo.cylinder, mat('clockBrass', '#b68a4e'), [0, 2.75, 0], [.52, .18, .52], group);
+    clockCase.rotation.x = Math.PI / 2;
+    const clockFace = mesh(geo.circle, mat('clockFace', '#fff3db'), [0, 2.75, -.105], [.43, .43, 1], group, false);
+    for (const [angle, length] of [[-.65,.27],[.2,.2]]) {
+      const hand = mesh(geo.cube, clockMetal, [Math.sin(angle) * length / 2, 2.75 + Math.cos(angle) * length / 2, -.13], [.025, length, .018], group, false);
+      hand.rotation.z = -angle;
+    }
+  } else if (name === 'bakery_cart') {
+    roundedBox(1.9, 1.05, 1.08, .18, '#bd8658', group, [0, .72, 0]);
+    roundedBox(2.28, .22, 1.52, .12, theme.accent, group, [0, 2.68, 0]);
+    for (const xPost of [-.83, .83]) roundedBox(.09, 1.45, .09, .04, '#79543e', group, [xPost, 1.94, 0]);
+    for (const wheelX of [-.72, .72]) mesh(new THREE.TorusGeometry(.34, .055, 8, 24), mat('cartWheel', '#4e504c'), [wheelX, .35, .5], null, group);
+    [-.55,-.18,.18,.55].forEach((px, index) => mesh(geo.sphereLow, mat(`cartTreat-${index}`, index % 2 ? '#f4b55e' : '#ffe1a2'), [px, 1.42, -.38], [.14,.1,.08], group));
+  }
+  applyBlenderTownProp(group);
+  return group;
+}
+
+function createHeroProp(assetId, x, z, rotation, scale, parent, theme) {
+  const group = new THREE.Group();
+  group.position.set(x, 0, z);
+  group.rotation.y = rotation;
+  group.scale.setScalar(scale);
+  group.userData.heroProp = { assetId, glow: theme.id === 'festival' ? '#ffbd73' : '#ffdca0' };
+  parent.add(group);
+  if (assetId === 'story_streetlamp') {
+    group.userData.lightOffsetY = 2.37 * scale;
+    parent.userData.lightAnchors?.push(group);
+  }
+  applyHeroProp(group);
+  return group;
 }
 
 function createRoadSurfaceDetails(world, theme, route) {
@@ -916,6 +1456,89 @@ function createRoadSurfaceDetails(world, theme, route) {
     }
     grate.receiveShadow = true;
   });
+}
+
+function createUrbanDetailLayer(world, theme, random) {
+  const detail = new THREE.Group();
+  detail.name = `urban-detail-${theme.id}`;
+  world.add(detail);
+
+  // Fine sidewalk joints are instanced: close cameras gain scale and material
+  // detail without turning every paving mark into a separate draw call.
+  const jointStep = compactViewport ? 2.65 : 1.55;
+  const jointPositions = [];
+  for (const x of [-8.72, 8.72]) {
+    for (let z = -18.2; z <= 17.2; z += jointStep) jointPositions.push([x, .225, z]);
+  }
+  const jointMaterial = mat(`paverJoint-${theme.id}`, new THREE.Color(theme.curb).multiplyScalar(.72));
+  const joints = new THREE.InstancedMesh(new THREE.BoxGeometry(.78, .018, .035), jointMaterial, jointPositions.length);
+  const instanceMatrix = new THREE.Matrix4();
+  jointPositions.forEach(([x, y, z], index) => {
+    instanceMatrix.makeTranslation(x, y, z);
+    joints.setMatrixAt(index, instanceMatrix);
+  });
+  joints.instanceMatrix.needsUpdate = true;
+  joints.castShadow = false; joints.receiveShadow = true; detail.add(joints);
+
+  // Sparse grass tufts and fallen petals hide the hard boundary between the
+  // authored town kit and the generated terrain.
+  const tuftCount = compactViewport ? 34 : 68;
+  const tuftGeometry = new THREE.ConeGeometry(.08, .28, 4);
+  const tuftMaterial = mat(`grassTuft-${theme.id}`, new THREE.Color(theme.grass).multiplyScalar(.72));
+  const tufts = new THREE.InstancedMesh(tuftGeometry, tuftMaterial, tuftCount);
+  const transform = new THREE.Object3D();
+  for (let index = 0; index < tuftCount; index++) {
+    const side = index % 2 ? 1 : -1;
+    transform.position.set(side * (9.35 + random() * 1.1), .13, -18 + random() * 36);
+    transform.rotation.set(0, random() * Math.PI, (random() - .5) * .22);
+    const size = .65 + random() * .8;
+    transform.scale.set(size, size, size);
+    transform.updateMatrix(); tufts.setMatrixAt(index, transform.matrix);
+  }
+  tufts.instanceMatrix.needsUpdate = true;
+  tufts.castShadow = !compactViewport; tufts.receiveShadow = true; detail.add(tufts);
+
+  const petalCount = compactViewport ? 18 : 36;
+  const petalMaterial = mat(`fallenPetal-${theme.id}`, new THREE.Color(theme.accent).lerp(new THREE.Color('#fff0cf'), .45));
+  const petals = new THREE.InstancedMesh(new THREE.CircleGeometry(.075, 8), petalMaterial, petalCount);
+  for (let index = 0; index < petalCount; index++) {
+    const side = index % 2 ? 1 : -1;
+    transform.position.set(side * (8.45 + random() * .48), .235, -17 + random() * 34);
+    transform.rotation.set(-Math.PI / 2, 0, random() * Math.PI);
+    transform.scale.set(1.4, .55 + random() * .5, 1);
+    transform.updateMatrix(); petals.setMatrixAt(index, transform.matrix);
+  }
+  petals.instanceMatrix.needsUpdate = true;
+  petals.castShadow = false; petals.receiveShadow = false; detail.add(petals);
+
+  // Utility poles and gently sagging cables are deliberately generated in
+  // Three.js. Curves are far cheaper here than baking unique meshes into every
+  // Blender street, and they react cleanly to the moving sky and camera.
+  const cableMaterial = new THREE.LineBasicMaterial({ color: theme.id === 'festival' ? '#59483f' : '#4e514c', transparent: true, opacity: .72 });
+  const poleMaterial = mat(`utilityPole-${theme.id}`, '#6d5847');
+  const insulatorMaterial = mat(`insulator-${theme.id}`, '#c9dfd5');
+  const cableSides = theme.id === 'canal' ? [9.62] : [-9.62, 9.62];
+  cableSides.forEach((x, sideIndex) => {
+    const zStops = compactViewport ? [-15, 0, 15] : [-16, -8, 0, 8, 16];
+    zStops.forEach((z, poleIndex) => {
+      const pole = mesh(geo.cylinder, poleMaterial, [x, 2.55, z], [.075, 5.1, .075], detail);
+      pole.castShadow = !compactViewport;
+      mesh(geo.cube, poleMaterial, [x, 4.72, z], [.72, .075, .075], detail);
+      for (const dx of [-.27, .27]) mesh(geo.sphereLow, insulatorMaterial, [x + dx, 4.82, z], [.065, .08, .065], detail, false);
+      if (poleIndex === zStops.length - 1) return;
+      const nextZ = zStops[poleIndex + 1];
+      for (const offset of [-.27, .27]) {
+        const cableCurve = new THREE.CatmullRomCurve3([
+          new THREE.Vector3(x + offset, 4.83, z),
+          new THREE.Vector3(x + offset, 4.52 - sideIndex * .03, (z + nextZ) / 2),
+          new THREE.Vector3(x + offset, 4.83, nextZ),
+        ]);
+        const cable = new THREE.Line(new THREE.BufferGeometry().setFromPoints(cableCurve.getPoints(18)), cableMaterial);
+        cable.castShadow = false; detail.add(cable);
+      }
+    });
+  });
+  return detail;
 }
 
 function createCanalBridge(world) {
@@ -1237,6 +1860,7 @@ function createWorld(themeIndex = 0) {
   world.userData.clouds = [];
   world.userData.plants = [];
   world.userData.lightAnchors = [];
+  world.userData.cameraBlockers = [];
   world.userData.water = null;
   scene.add(world);
   const route = buildStageRoute(themeIndex);
@@ -1245,6 +1869,7 @@ function createWorld(themeIndex = 0) {
   ground.rotation.x = -Math.PI / 2; ground.castShadow = false;
   const stageRoad = createStreetNetwork(world, theme, route);
   createRoadSurfaceDetails(world, theme, route);
+  world.userData.urbanDetail = createUrbanDetailLayer(world, theme, random);
   world.userData.destinationMarker = createDestinationMarker(world, theme, route);
   createDistantScenery(world, theme, random);
 
@@ -1256,7 +1881,7 @@ function createWorld(themeIndex = 0) {
     createBuilding({
       x: x + canalPush, z: z + (random() - .5) * 1.2, w: 4.8 + random() * 1.3,
       h: 4.7 + random() * 3.2, d: 4.6 + random() * .8, color: theme.buildings[index], roof: theme.roofs[index],
-      sign: index % 3 === themeIndex % 3, side, variant: ['a', 'b', 'c'][index % 3]
+      sign: index % 3 === themeIndex % 3, side, variant: ['a', 'b', 'c', 'd', 'e', 'b'][index % 6]
     }, world, theme);
   });
   createBuilding({ x: 0, z: -20.2, w: 8.3, h: 6.2, d: 4.5, color: theme.goal, roof: theme.goalRoof, sign: true, side: 'end', variant: 'goal' }, world, theme);
@@ -1307,6 +1932,49 @@ function createWorld(themeIndex = 0) {
   planterSpecs.forEach(([x,z,rotation],index) => {
     const planter = createFlowerPlanter(x,z,rotation,world,theme,index*.8); world.userData.plants.push(...planter.userData.stems);
   });
+  const safeSide = theme.id === 'canal' ? 1 : -1;
+  createTownLandmark('reward_kiosk', safeSide * 8.15, -16.35, safeSide > 0 ? -Math.PI / 2 : Math.PI / 2, .9, world, theme);
+  createTownLandmark('picnic', -safeSide * 8.3, 8.9, safeSide > 0 ? Math.PI / 2 : -Math.PI / 2, .86, world, theme);
+  createTownLandmark('sign', safeSide * 7.75, 14.25, safeSide > 0 ? -Math.PI / 2 : Math.PI / 2, .92, world, theme);
+  createTownLandmark('sign', -safeSide * 7.75, -3.4, safeSide > 0 ? Math.PI / 2 : -Math.PI / 2, .82, world, theme);
+  createTownLandmark('planter', safeSide * 7.7, 4.6, safeSide > 0 ? -Math.PI / 2 : Math.PI / 2, .86, world, theme);
+  const authoredStreetProps = theme.id === 'canal'
+    ? [
+        ['vending', 8.72, 12.2, -Math.PI / 2, .78],
+        ['bicycle', 8.76, 7.7, -Math.PI / 2, .86],
+        ['hydrant', 8.72, 1.2, -Math.PI / 2, .82],
+        ['street_clock', 8.72, -5.1, -Math.PI / 2, .84],
+        ['bakery_cart', 8.78, -11.2, -Math.PI / 2, .62],
+      ]
+    : [
+        ['vending', -8.72, 12.1, Math.PI / 2, .78],
+        ['hydrant', -8.72, 1.0, Math.PI / 2, .82],
+        ['street_clock', 8.72, -5.0, -Math.PI / 2, .84],
+        ['bakery_cart', -8.72, -11.0, Math.PI / 2, .62],
+      ];
+  authoredStreetProps.forEach(([name, x, z, rotation, scale]) => createTownLandmark(name, x, z, rotation, scale, world, theme));
+
+  // Hero props are deliberately curated per district instead of stamped into
+  // every street. Each cluster tells one tiny resident-scale story and leaves
+  // enough visual breathing room for the route and grab/throw interactions.
+  const heroStoryProps = theme.id === 'canal'
+    ? [
+        ['canal_story_bench', 8.62, -13.65, -Math.PI / 2, .86],
+        ['story_streetlamp', 8.34, -2.25, -Math.PI / 2, .88],
+        ['neighborhood_mailbox', 8.68, 4.0, -Math.PI / 2, .86],
+      ]
+    : theme.id === 'festival'
+      ? [
+          ['bakery_delivery_bicycle', 8.7, 8.2, -Math.PI / 2, .94],
+          ['bakery_bread_crate', 8.12, 9.45, -Math.PI / 2, .92],
+          ['story_streetlamp', -8.38, -6.8, Math.PI / 2, .9],
+        ]
+      : [
+          ['bakery_delivery_bicycle', 8.7, 8.2, -Math.PI / 2, .94],
+          ['bakery_bread_crate', 8.12, 9.45, -Math.PI / 2, .92],
+          ['neighborhood_mailbox', -8.68, -2.2, Math.PI / 2, .86],
+        ];
+  heroStoryProps.forEach(([assetId, x, z, rotation, scale]) => createHeroProp(assetId, x, z, rotation, scale, world, theme));
   return { root: world, road: stageRoad, route, theme };
 }
 
@@ -1335,6 +2003,7 @@ function loadStage(index) {
   scene.fog.color.set(stage.theme.fog);
   document.querySelector('#stageNumber').textContent = stage.theme.number;
   document.querySelector('#stageName').textContent = stage.theme.name;
+  if (worldDistrict) worldDistrict.textContent = stage.theme.district;
   destinationName.textContent = stage.theme.destination;
   destinationDistance.textContent = `${Math.ceil(activeRoute.totalLength)}m`;
   document.querySelector('.mission-card strong').textContent = stage.theme.mission;
@@ -1345,10 +2014,23 @@ const cat = createCat();
 setupCatPokeTargets(cat);
 const introCow = createCow();
 const introGoat = createGoat();
+cat.userData.residentId = 'komugi';
+introCow.userData.residentId = 'mochiushi';
+introGoat.userData.residentId = 'mofujii';
+setupCatPokeTargets(introCow);
+setupCatPokeTargets(introGoat);
 scene.add(cat, introCow, introGoat);
 cat.position.set(0, 0, 2.6); cat.rotation.y = Math.PI + .24;
 introGoat.position.set(-1.85, 0, 3.25); introGoat.rotation.y = Math.PI + .16;
 introCow.position.set(1.75, 0, 3.1); introCow.rotation.y = Math.PI + .3;
+
+const residentWalkers = [
+  { id: 'komugi', object: cat, state: routeState, speed: .86, lane: 0, direction: 1, looping: false, stepSign: 0 },
+  { id: 'mochiushi', object: introCow, state: { distance: 0, lateral: 1.02, segmentIndex: 0 }, speed: .43, lane: 1.02, direction: 1, looping: true, stepSign: 0 },
+  { id: 'mofujii', object: introGoat, state: { distance: 0, lateral: -1.08, segmentIndex: 0 }, speed: .31, lane: -1.08, direction: -1, looping: true, stepSign: 0 },
+];
+const residentById = new Map(residentWalkers.map(resident => [resident.id, resident]));
+const residentForObject = object => residentWalkers.find(resident => resident.object === object);
 
 const shadowDiscMat = new THREE.MeshBasicMaterial({ color: '#4f5548', transparent: true, opacity: .11, depthWrite: false });
 function addBlobShadow(target, scale = 1) {
@@ -1359,6 +2041,8 @@ function addBlobShadow(target, scale = 1) {
 addBlobShadow(cat, 1); addBlobShadow(introCow, 1.25); addBlobShadow(introGoat, 1.2);
 
 let selectedType = 'cone';
+let selectedAction = 'poke';
+let selectedResidentId = 'komugi';
 let ghost = null;
 let obstacles = [];
 let elapsed = 0;
@@ -1387,8 +2071,39 @@ let cameraMode = 0;
 let cameraModeTimer = 0;
 let cameraModeDuration = 6.8;
 let cameraCutPending = true;
+let manualCameraPreferred = false;
+const manualCamera = {
+  enabled: false,
+  yaw: .62,
+  pitch: .54,
+  distance: 14,
+  minDistance: 4.6,
+  maxDistance: 28,
+  dragging: false,
+  dragPointerId: null,
+  dragPointerType: '',
+  dragButton: 0,
+  dragAllowsTap: false,
+  dragMoved: false,
+  startX: 0,
+  startY: 0,
+  lastX: 0,
+  lastY: 0,
+  touchGesture: false,
+  pinchDistance: 0,
+  pinchX: 0,
+  pinchY: 0,
+  snapPending: false,
+};
+const cameraTouchPointers = new Map();
+const manualCameraFocus = new THREE.Vector3();
+const manualCameraOffset = new THREE.Vector3();
 let catAnticipation = 0;
 let directPokeAction = null;
+let residentAction = null;
+let residentFocusTimer = 0;
+let totalFlicks = 0;
+let treatsGivenThisRun = 0;
 let pokeCharges = 3;
 let pokeRecharge = 0;
 let pokeChain = 0;
@@ -1396,10 +2111,15 @@ let lastPokeAt = -99;
 let pokeLockout = 0;
 let directPokes = 0;
 let pokeTutorial = true;
+let heldResident = null;
 const particles = [];
-const stocks = { cone: Infinity, box: 4, cow: 2, goat: 1 };
+const stocks = { cone: Infinity, box: 6 };
 const pointer = new THREE.Vector2();
 const raycaster = new THREE.Raycaster();
+let pointerGesture = null;
+const grabPlaneNormal = new THREE.Vector3();
+const grabWorldPoint = new THREE.Vector3();
+const grabDelta = new THREE.Vector3();
 const groundPoint = new THREE.Vector3();
 let placementProjection = null;
 const clock = new THREE.Clock();
@@ -1415,6 +2135,183 @@ const environmentPalette = {
 const environmentScratch = { top: new THREE.Color(), horizon: new THREE.Color(), sun: new THREE.Color(), ground: new THREE.Color() };
 let lastEnvironmentLightLevel = -1;
 let mobileShadowAccumulator = 0;
+
+function getManualCameraFocus(target = manualCameraFocus) {
+  const selected = residentById.get(selectedResidentId) || residentWalkers[0];
+  target.copy(selected.object.position);
+  target.y += selected.object.userData.type === 'cat' ? 1.3 : 1.72;
+  return target;
+}
+
+function setOrbitFromOffset(offset) {
+  const distance = THREE.MathUtils.clamp(offset.length(), manualCamera.minDistance, manualCamera.maxDistance);
+  manualCamera.distance = distance;
+  manualCamera.pitch = THREE.MathUtils.clamp(Math.asin(THREE.MathUtils.clamp(offset.y / Math.max(.001, distance), -1, 1)), .12, 1.24);
+  manualCamera.yaw = Math.atan2(offset.x, offset.z);
+}
+
+function updateManualCameraUI() {
+  if (!cameraModeButton) return;
+  cameraModeButton.setAttribute('aria-pressed', String(manualCamera.enabled));
+  cameraModeButton.setAttribute('aria-label', manualCamera.enabled ? 'カメラを自動視点に戻す' : 'カメラを手動視点に切り替える');
+  cameraModeButton.title = manualCamera.enabled ? 'カメラ: FREE（Cキーで自動に戻す）' : 'カメラ: AUTO（Cキーで切り替え）';
+  if (cameraModeLabel) cameraModeLabel.textContent = manualCamera.enabled ? 'FREE' : 'AUTO';
+  if (cameraResetButton) cameraResetButton.hidden = !manualCamera.enabled;
+  app.classList.toggle('is-manual-camera', manualCamera.enabled);
+  if (!manualCamera.enabled) app.classList.remove('is-camera-dragging');
+}
+
+function setManualCamera(enabled, announce = true, remember = true) {
+  enabled = Boolean(enabled);
+  if (remember) manualCameraPreferred = enabled;
+  if (enabled === manualCamera.enabled) return;
+  if (enabled) {
+    getManualCameraFocus();
+    manualCameraOffset.copy(camera.position).sub(manualCameraFocus);
+    setOrbitFromOffset(manualCameraOffset);
+    residentFocusTimer = 0;
+    cameraCutPending = false;
+  } else {
+    manualCamera.dragging = false;
+    manualCamera.dragPointerId = null;
+    manualCamera.touchGesture = false;
+    manualCamera.pinchDistance = 0;
+    manualCamera.snapPending = false;
+    cameraTouchPointers.clear();
+    cameraModeTimer = 0;
+    cameraCutPending = true;
+  }
+  manualCamera.enabled = enabled;
+  updateManualCameraUI();
+  if (announce && phase === 'playing') {
+    showToast(enabled
+      ? (compactViewport ? 'FREE視点：ドラッグで回す／ピンチでズーム' : 'FREE視点：ドラッグ・右ドラッグで回す／ホイールでズーム')
+      : 'AUTO視点：街に合わせてカメラが動くよ');
+    playSound('select');
+  }
+}
+
+function resetManualCamera(announce = true, snap = false) {
+  if (!manualCamera.enabled) setManualCamera(true, false);
+  const selected = residentById.get(selectedResidentId) || residentWalkers[0];
+  const frame = sampleRouteAtDistance(activeRoute, selected.state.distance)
+    || { tangent: catRouteDirection, normal: catRouteNormal };
+  manualCameraOffset.set(0, compactViewport ? 5.9 : 6.8, 0)
+    .addScaledVector(frame.tangent, -(compactViewport ? 8.2 : 10.2))
+    .addScaledVector(frame.normal, compactViewport ? 3.2 : 4.5);
+  setOrbitFromOffset(manualCameraOffset);
+  manualCamera.snapPending = snap;
+  cameraCutPending = snap;
+  if (announce && phase === 'playing') {
+    showToast(`${RESIDENT_CONFIG[selected.id].name}を見やすい角度に戻したよ`);
+    playSound('select');
+  }
+}
+
+function nudgeManualCamera(delta) {
+  if (phase !== 'playing') return;
+  if (!manualCamera.enabled) setManualCamera(true, false);
+  const selected = residentById.get(selectedResidentId) || residentWalkers[0];
+  const frame = sampleRouteAtDistance(activeRoute, selected.state.distance)
+    || { tangent: catRouteDirection, normal: catRouteNormal };
+  const near = delta < 0;
+  manualCameraOffset.set(0, near ? (compactViewport ? 3.35 : 3.65) : (compactViewport ? 9.2 : 10.8), 0)
+    .addScaledVector(frame.tangent, selected.direction * (near ? (compactViewport ? 4.5 : 5.1) : -(compactViewport ? 10.8 : 13.5)))
+    .addScaledVector(frame.normal, near ? (compactViewport ? 1.25 : 1.65) : (compactViewport ? 4.4 : 6.2));
+  setOrbitFromOffset(manualCameraOffset);
+  manualCamera.snapPending = true;
+  cameraCutPending = true;
+  residentFocusTimer = 0;
+  showToast(near ? 'ぎゅっと近くで、表情を見る' : 'すこし離れて、町ごと眺める');
+  playSound('select');
+}
+
+function beginManualCameraDrag(event, allowsTap = false) {
+  if (phase !== 'playing') return;
+  setManualCamera(true);
+  manualCamera.dragging = true;
+  manualCamera.dragPointerId = event.pointerId;
+  manualCamera.dragPointerType = event.pointerType;
+  manualCamera.dragButton = event.button;
+  manualCamera.dragAllowsTap = allowsTap;
+  manualCamera.dragMoved = false;
+  manualCamera.startX = manualCamera.lastX = event.clientX;
+  manualCamera.startY = manualCamera.lastY = event.clientY;
+  app.classList.add('is-camera-dragging');
+  try { canvas.setPointerCapture?.(event.pointerId); } catch { /* synthetic or already released pointer */ }
+  event.preventDefault();
+}
+
+function updateManualCameraDrag(event) {
+  if (!manualCamera.dragging || event.pointerId !== manualCamera.dragPointerId) return false;
+  const dx = event.clientX - manualCamera.lastX;
+  const dy = event.clientY - manualCamera.lastY;
+  const total = Math.hypot(event.clientX - manualCamera.startX, event.clientY - manualCamera.startY);
+  if (total > (event.pointerType === 'touch' ? 7 : 4)) manualCamera.dragMoved = true;
+  if (manualCamera.dragMoved) {
+    manualCamera.yaw -= dx * (event.pointerType === 'touch' ? .008 : .0065);
+    manualCamera.pitch = THREE.MathUtils.clamp(manualCamera.pitch - dy * (event.pointerType === 'touch' ? .007 : .0055), .12, 1.24);
+  }
+  manualCamera.lastX = event.clientX;
+  manualCamera.lastY = event.clientY;
+  event.preventDefault();
+  return true;
+}
+
+function finishManualCameraDrag(event, cancelled = false) {
+  if (!manualCamera.dragging || event.pointerId !== manualCamera.dragPointerId) return false;
+  const allowTap = manualCamera.dragAllowsTap && !manualCamera.dragMoved && !cancelled;
+  manualCamera.dragging = false;
+  manualCamera.dragPointerId = null;
+  manualCamera.dragAllowsTap = false;
+  app.classList.remove('is-camera-dragging');
+  try { canvas.releasePointerCapture?.(event.pointerId); } catch { /* already released */ }
+  if (allowTap) {
+    if (selectedAction === 'block') {
+      if (updatePointer(event)) placeSelected();
+    } else showToast('キャラをタップしてちょっかい／空いている場所をドラッグして視点移動');
+  }
+  event.preventDefault();
+  return true;
+}
+
+function startManualPinch() {
+  if (cameraTouchPointers.size < 2) return;
+  if (heldResident) cancelResidentGrab();
+  if (pointerGesture) {
+    try { canvas.releasePointerCapture?.(pointerGesture.pointerId); } catch { /* already released */ }
+    pointerGesture = null;
+  }
+  if (manualCamera.dragging) {
+    manualCamera.dragging = false;
+    manualCamera.dragPointerId = null;
+  }
+  setManualCamera(true);
+  manualCamera.touchGesture = true;
+  app.classList.add('is-camera-dragging');
+  const [a, b] = [...cameraTouchPointers.values()];
+  manualCamera.pinchDistance = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+  manualCamera.pinchX = (a.x + b.x) * .5;
+  manualCamera.pinchY = (a.y + b.y) * .5;
+}
+
+function updateManualPinch() {
+  if (!manualCamera.touchGesture || cameraTouchPointers.size < 2) return;
+  const [a, b] = [...cameraTouchPointers.values()];
+  const distance = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
+  const centerX = (a.x + b.x) * .5;
+  const centerY = (a.y + b.y) * .5;
+  manualCamera.yaw -= (centerX - manualCamera.pinchX) * .008;
+  manualCamera.pitch = THREE.MathUtils.clamp(manualCamera.pitch - (centerY - manualCamera.pinchY) * .007, .12, 1.24);
+  manualCamera.distance = THREE.MathUtils.clamp(
+    manualCamera.distance * (manualCamera.pinchDistance / distance),
+    manualCamera.minDistance,
+    manualCamera.maxDistance,
+  );
+  manualCamera.pinchDistance = distance;
+  manualCamera.pinchX = centerX;
+  manualCamera.pinchY = centerY;
+}
 
 function updateEnvironment(dt) {
   const advance = phase === 'playing' ? .00325 : phase === 'intro' ? .00055 : .0002;
@@ -1512,39 +2409,56 @@ function setGhost(type) {
 setGhost(selectedType);
 
 async function loadProductionBlenderAssets() {
-  const [catAsset, cowAsset, goatAsset, townAsset] = await Promise.all([
-    gltfLoader.loadAsync('/models/komugi.glb'),
-    gltfLoader.loadAsync('/models/mochiushi.glb'),
-    gltfLoader.loadAsync('/models/mofujii.glb'),
-    gltfLoader.loadAsync('/models/town_kit.glb')
+  const assetPath = filename => `${import.meta.env.BASE_URL}models/${filename}`;
+  const results = await Promise.allSettled([
+    gltfLoader.loadAsync(assetPath('komugi.glb')),
+    gltfLoader.loadAsync(assetPath('mochiushi.glb')),
+    gltfLoader.loadAsync(assetPath('mofujii.glb')),
+    gltfLoader.loadAsync(assetPath('town_kit.glb')),
+    gltfLoader.loadAsync(assetPath('hero_props.glb')),
+    gltfLoader.loadAsync(assetPath('komugi_bakery.glb'))
   ]);
-  blenderTemplates.cat = catAsset.scene;
-  blenderTemplates.cow = cowAsset.scene;
-  blenderTemplates.goat = goatAsset.scene;
-  blenderTemplates.town = townAsset.scene;
-  hydrateCharacter(cat, blenderTemplates.cat, 'cat');
-  hydrateCharacter(introCow, blenderTemplates.cow, 'cow');
-  hydrateCharacter(introGoat, blenderTemplates.goat, 'goat');
+  const getScene = index => results[index].status === 'fulfilled' ? results[index].value.scene : null;
+  blenderTemplates.cat = getScene(0);
+  blenderTemplates.cow = getScene(1);
+  blenderTemplates.goat = getScene(2);
+  blenderTemplates.town = getScene(3);
+  blenderTemplates.heroProps = getScene(4);
+  blenderTemplates.bakery = getScene(5);
+  if (blenderTemplates.cat) hydrateCharacter(cat, blenderTemplates.cat, 'cat');
+  if (blenderTemplates.cow) hydrateCharacter(introCow, blenderTemplates.cow, 'cow');
+  if (blenderTemplates.goat) hydrateCharacter(introGoat, blenderTemplates.goat, 'goat');
   obstacles.forEach(obstacle => {
     if (obstacle.userData.type === 'cow') hydrateCharacter(obstacle, blenderTemplates.cow, 'cow');
     if (obstacle.userData.type === 'goat') hydrateCharacter(obstacle, blenderTemplates.goat, 'goat');
   });
   const buildings = [];
   const townProps = [];
+  const heroProps = [];
   scene.traverse(node => {
     if (node.userData.buildingSpec) buildings.push(node);
     if (node.userData.townProp) townProps.push(node);
+    if (node.userData.heroProp) heroProps.push(node);
   });
-  buildings.forEach(applyBlenderBuilding);
-  townProps.forEach(applyBlenderTownProp);
+  if (blenderTemplates.town) {
+    buildings.forEach(applyBlenderBuilding);
+    townProps.forEach(applyBlenderTownProp);
+  }
+  if (blenderTemplates.heroProps) heroProps.forEach(applyHeroProp);
   lastEnvironmentLightLevel = -1;
   setGhost(selectedType);
-  calmCat();
-  document.documentElement.dataset.models = 'blender';
+  residentWalkers.forEach(({ object }) => calmResident(object));
+  const loadedCount = results.filter(result => result.status === 'fulfilled').length;
+  document.documentElement.dataset.models = loadedCount === results.length ? 'blender' : loadedCount ? 'mixed' : 'procedural';
+  results.filter(result => result.status === 'rejected').forEach(result => console.warn('One Blender asset stayed on its procedural fallback.', result.reason));
 }
-loadProductionBlenderAssets().catch(error => {
-  console.warn('Blender assets could not be loaded; procedural fallback remains active.', error);
-});
+if (visualMode === 'procedural') {
+  document.documentElement.dataset.models = 'procedural';
+} else {
+  loadProductionBlenderAssets().catch(error => {
+    console.warn('Blender assets could not be loaded; procedural fallback remains active.', error);
+  });
+}
 
 function setPointerRay(event) {
   const rect = canvas.getBoundingClientRect();
@@ -1553,25 +2467,269 @@ function setPointerRay(event) {
   raycaster.setFromCamera(pointer, camera);
 }
 
-function hitTestCat() {
-  if (!cat.visible || !cat.userData.pokeTargets?.length) return null;
-  const proxyHit = raycaster.intersectObjects(cat.userData.pokeTargets, false)[0];
-  const visibleParts = [cat.userData.head,cat.userData.body,cat.userData.belly,cat.userData.maskL,cat.userData.maskR,cat.userData.cheekL,cat.userData.cheekR].filter(Boolean);
-  const surfaceHit = raycaster.intersectObjects(visibleParts, true)[0];
-  if (!proxyHit && !surfaceHit) return null;
-  // A proxy hidden behind the body should not make the back of the head count as a cheek.
-  if (proxyHit && (!surfaceHit || proxyHit.distance <= surfaceHit.distance + .24)) {
-    return { zone: proxyHit.object.userData.pokeZone, hit: proxyHit, catHit: true };
+function hitTestCharacter(event = null) {
+  const visibleResidents = residentWalkers.filter(resident => resident.object.visible && resident.object.userData.pokeTargets?.length);
+  if (!visibleResidents.length) return null;
+  // In grab mode, honour the resident the player explicitly selected first.
+  // Residents often overlap in the narrow mobile camera; without this priority,
+  // touching the "もちうしにタッチ" marker could grab Komugi walking in front.
+  if (selectedAction === 'flick') {
+    const selectedResident = visibleResidents.find(resident => resident.id === selectedResidentId);
+    const markerRect = event && !targetMarker.hidden ? targetMarker.getBoundingClientRect() : null;
+    const markerHit = markerRect
+      && event.clientX >= markerRect.left - 8 && event.clientX <= markerRect.right + 8
+      && event.clientY >= markerRect.top - 8 && event.clientY <= markerRect.bottom + 8;
+    if (selectedResident && markerHit) {
+      const grabHeight = selectedResident.object.userData.type === 'cat' ? 1.35 : 1.65;
+      const markerPoint = selectedResident.object.position.clone();
+      markerPoint.y += grabHeight;
+      return {
+        zone: 'belly',
+        hit: { point: markerPoint, distance: camera.position.distanceTo(markerPoint) },
+        target: selectedResident.object,
+        residentId: selectedResident.id,
+        characterHit: true,
+      };
+    }
+    const selectedBodyHit = selectedResident && raycaster.intersectObject(selectedResident.object.userData.model, true)
+      .find(hit => hit.object.material !== pokeProxyMaterial && !hit.object.name.startsWith('poke-'));
+    if (selectedBodyHit) {
+      return {
+        zone: 'belly',
+        hit: selectedBodyHit,
+        target: selectedResident.object,
+        residentId: selectedResident.id,
+        characterHit: true,
+      };
+    }
   }
-  let zone = null;
-  if (surfaceHit) {
-    const localPoint = cat.userData.model.worldToLocal(surfaceHit.point.clone());
-    const bodyPart = surfaceHit.object === cat.userData.belly || surfaceHit.object === cat.userData.body || localPoint.y < 1.42;
-    // A tap from behind still counts: the dedicated touch camera immediately
-    // swings around so the player sees the cheek or belly response they caused.
-    zone = bodyPart ? 'belly' : localPoint.x < 0 ? 'cheekL' : 'cheekR';
+  const proxies = visibleResidents.flatMap(resident => resident.object.userData.pokeTargets);
+  const proxyHits = raycaster.intersectObjects(proxies, false);
+  for (const proxyHit of proxyHits) {
+    const target = proxyHit.object.userData.characterTarget;
+    if (!target?.visible) continue;
+    // Reject a cheek proxy seen through the back of the character. This keeps
+    // direct interaction intentional while retaining a very generous mobile hit area.
+    const solidHit = raycaster.intersectObject(target.userData.model, true)
+      .find(hit => hit.object.material !== pokeProxyMaterial && !hit.object.name.startsWith('poke-'));
+    // The cow's muzzle and the goat's layered beard sit in front of their soft
+    // interaction volumes. Allow that authored depth while still rejecting a
+    // proxy reached through the whole back of a character.
+    const occlusionAllowance = target.userData.type === 'cat' ? .36 : .92;
+    if (solidHit && solidHit.distance + occlusionAllowance < proxyHit.distance) continue;
+    return {
+      zone: proxyHit.object.userData.pokeZone,
+      hit: proxyHit,
+      target,
+      residentId: target.userData.residentId,
+      characterHit: true,
+    };
   }
-  return { zone, hit: surfaceHit, catHit: true };
+  // Poking remains a deliberate cheek/belly interaction, but grabbing should
+  // work from the whole silhouette. A player who sees a back or side view must
+  // never be shown a target marker that silently refuses the grab.
+  if (selectedAction === 'flick') {
+    let closestBodyHit = null;
+    visibleResidents.forEach(resident => {
+      const bodyHit = raycaster.intersectObject(resident.object.userData.model, true)
+        .find(hit => hit.object.material !== pokeProxyMaterial && !hit.object.name.startsWith('poke-'));
+      if (!bodyHit || (closestBodyHit && closestBodyHit.hit.distance <= bodyHit.distance)) return;
+      closestBodyHit = {
+        zone: 'belly',
+        hit: bodyHit,
+        target: resident.object,
+        residentId: resident.id,
+        characterHit: true,
+      };
+    });
+    if (closestBodyHit) return closestBodyHit;
+  }
+  return null;
+}
+
+function pointOnGrabPlane(event, state = heldResident, target = grabWorldPoint) {
+  if (!state) return null;
+  setPointerRay(event);
+  return raycaster.ray.intersectPlane(state.plane, target);
+}
+
+function beginResidentGrab(characterHit, event) {
+  if (phase !== 'playing' || anyResidentBusy()) return false;
+  const { target, residentId, zone, hit } = characterHit;
+  const walker = residentById.get(residentId);
+  if (!walker) return false;
+  selectResident(residentId, false);
+  camera.getWorldDirection(grabPlaneNormal);
+  const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(grabPlaneNormal, hit.point);
+  const now = performance.now();
+  heldResident = {
+    target,
+    walker,
+    residentId,
+    zone,
+    plane,
+    pointerId: event.pointerId,
+    startedAt: now,
+    originalPosition: target.position.clone(),
+    originalYaw: target.rotation.y,
+    desiredPosition: target.position.clone(),
+    currentPosition: target.position.clone(),
+    grabOffset: target.position.clone().sub(hit.point),
+    samples: [{ point: target.position.clone(), time: now }],
+  };
+  target.userData.actionBusy = true;
+  residentFocusTimer = 3.2;
+  cameraCutPending = true;
+  pointerGesture = {
+    grab: true,
+    hit: characterHit,
+    startX: event.clientX,
+    startY: event.clientY,
+    lastX: event.clientX,
+    lastY: event.clientY,
+    startedAt: now,
+    pointerId: event.pointerId,
+    action: 'flick',
+  };
+  app.classList.add('is-grabbing-resident', 'is-poke-reaction');
+  showSpeech(`${RESIDENT_CONFIG[residentId].name === 'もふじい' ? 'ほっ、' : ''}つかまった…！？`);
+  showToast('そのまま動かして、離すとぽーん！');
+  sound.sfx('cheekPoke');
+  navigator.vibrate?.(10);
+  try { canvas.setPointerCapture?.(event.pointerId); } catch { /* already captured */ }
+  event.preventDefault();
+  return true;
+}
+
+function updateResidentGrab(event) {
+  if (!heldResident || event.pointerId !== heldResident.pointerId) return false;
+  const planePoint = pointOnGrabPlane(event);
+  if (!planePoint) return false;
+  const state = heldResident;
+  state.desiredPosition.copy(planePoint).add(state.grabOffset);
+  grabDelta.copy(state.desiredPosition).sub(state.originalPosition);
+  const horizontalLength = Math.hypot(grabDelta.x, grabDelta.z);
+  const horizontalLimit = compactViewport ? 3.2 : 4.2;
+  if (horizontalLength > horizontalLimit) {
+    grabDelta.x *= horizontalLimit / horizontalLength;
+    grabDelta.z *= horizontalLimit / horizontalLength;
+  }
+  grabDelta.y = THREE.MathUtils.clamp(grabDelta.y, -.15, compactViewport ? 3.35 : 4.15);
+  state.desiredPosition.copy(state.originalPosition).add(grabDelta);
+  const now = performance.now();
+  state.samples.push({ point: state.desiredPosition.clone(), time: now });
+  while (state.samples.length > 2 && state.samples[0].time < now - 130) state.samples.shift();
+  if (pointerGesture?.grab) {
+    pointerGesture.lastX = event.clientX;
+    pointerGesture.lastY = event.clientY;
+  }
+  event.preventDefault();
+  return true;
+}
+
+function restoreGrabbedResident(state, calm = true) {
+  if (!state) return;
+  const { target } = state;
+  target.position.copy(state.originalPosition);
+  target.rotation.set(0, state.originalYaw, 0);
+  target.userData.model.position.set(0, 0, 0);
+  target.userData.model.rotation.set(0, 0, 0);
+  target.userData.model.scale.set(1, 1, 1);
+  target.userData.actionBusy = false;
+  ['body','belly','head','cheekL','cheekR','earL','earR','leftEar','rightEar','innerL','innerR','armL','armR','beard','cane']
+    .forEach(name => restorePart(target.userData, name));
+  if (calm) calmResident(target);
+}
+
+function cancelResidentGrab() {
+  if (!heldResident) return;
+  const state = heldResident;
+  heldResident = null;
+  restoreGrabbedResident(state);
+  pointerGesture = null;
+  app.classList.remove('is-grabbing-resident', 'is-poke-reaction');
+  cameraCutPending = true;
+}
+
+function releaseResidentGrab(event, cancelled = false) {
+  if (!heldResident || event.pointerId !== heldResident.pointerId) return false;
+  const state = heldResident;
+  if (!cancelled) updateResidentGrab(event);
+  const gestureTravel = pointerGesture
+    ? Math.hypot(event.clientX - pointerGesture.startX, event.clientY - pointerGesture.startY)
+    : 0;
+  const heldFor = performance.now() - state.startedAt;
+  const samples = state.samples;
+  const firstSample = samples[0];
+  const lastSample = samples[samples.length - 1];
+  const sampleSeconds = Math.max(.025, (lastSample.time - firstSample.time) / 1000);
+  const throwVelocity = lastSample.point.clone().sub(firstSample.point).multiplyScalar(.46 / sampleSeconds);
+  const horizontalSpeed = Math.hypot(throwVelocity.x, throwVelocity.z);
+  if (horizontalSpeed > 5.4) {
+    throwVelocity.x *= 5.4 / horizontalSpeed;
+    throwVelocity.z *= 5.4 / horizontalSpeed;
+  }
+  throwVelocity.y = THREE.MathUtils.clamp(2.65 + throwVelocity.y * .28, 2.35, 5.25);
+  const launchPosition = state.target.position.clone();
+  heldResident = null;
+  app.classList.remove('is-grabbing-resident', 'is-poke-reaction');
+  state.target.userData.actionBusy = false;
+  if (cancelled) {
+    restoreGrabbedResident(state);
+    cameraCutPending = true;
+    return true;
+  }
+  const isThrow = gestureTravel >= (compactViewport ? 22 : 28) || heldFor >= 260;
+  if (!isThrow) {
+    restoreGrabbedResident(state, false);
+    startResidentAction(state.target, 'flick', state.zone, event);
+    return true;
+  }
+  startResidentAction(state.target, 'throw', state.zone, event, null, {
+    returnPosition: state.originalPosition,
+    baseYaw: state.originalYaw,
+    launchPosition,
+    throwVelocity,
+    duration: 1.48 + Math.min(.34, Math.hypot(throwVelocity.x, throwVelocity.z) * .045),
+  });
+  return true;
+}
+
+function updateHeldResident(dt) {
+  if (!heldResident) return;
+  const state = heldResident;
+  const { target } = state;
+  const u = target.userData;
+  const time = (performance.now() - state.startedAt) / 1000;
+  state.currentPosition.lerp(state.desiredPosition, 1 - Math.exp(-dt * 18));
+  target.position.copy(state.currentPosition);
+  target.position.y += .27 + Math.sin(Math.min(1, time * 5) * Math.PI) * .12;
+  target.rotation.set(0, state.originalYaw, Math.sin(time * 5.5) * .055);
+  ['body','belly','head','cheekL','cheekR','earL','earR','leftEar','rightEar','innerL','innerR','armL','armR','beard','cane']
+    .forEach(name => restorePart(u, name));
+  setResidentExpression(target, 'surprised', 1.2);
+  const squeeze = .5 + Math.sin(time * 9) * .5;
+  u.model.position.set(0, 0, 0);
+  u.model.rotation.set(0, Math.sin(time * 2.4) * .08, -Math.sin(time * 4.2) * .045);
+  u.model.scale.set(1 + squeeze * .07, 1 - squeeze * .105, 1 + squeeze * .06);
+  if (u.armL) u.armL.rotation.z -= .32;
+  if (u.armR) u.armR.rotation.z += .32;
+}
+
+function getPlacementTarget() {
+  return residentById.get(selectedResidentId) || residentWalkers[0];
+}
+
+function routeAheadForWalker(projection, walker = getPlacementTarget()) {
+  if (!projection || !walker) return -Infinity;
+  return walker.direction * (projection.along - walker.state.distance);
+}
+
+function routeRemainingForWalker(walker = getPlacementTarget()) {
+  if (!walker) return 0;
+  return walker.direction > 0
+    ? activeRoute.totalLength - walker.state.distance
+    : walker.state.distance;
 }
 
 function updatePointer(event) {
@@ -1580,14 +2738,15 @@ function updatePointer(event) {
     return false;
   }
   setPointerRay(event);
-  const catHit = hitTestCat();
-  app.classList.toggle('is-cat-hover', Boolean(catHit?.zone));
-  if (catHit) { ghost.visible = false; return false; }
+  const characterHit = hitTestCharacter(event);
+  app.classList.toggle('is-cat-hover', Boolean(characterHit?.zone));
+  if (characterHit) { ghost.visible = false; return false; }
+  if (selectedAction !== 'block') { ghost.visible = false; placementProjection = null; return false; }
   const hit = raycaster.intersectObjects(road?.userData?.surfaces || [], false)[0];
   if (!hit) { ghost.visible = false; placementProjection = null; return false; }
   groundPoint.copy(hit.point);
   placementProjection = projectPointToRoute(groundPoint, activeRoute);
-  const routeAhead = placementProjection?.along - routeState.distance;
+  const routeAhead = routeAheadForWalker(placementProjection);
   if (placementProjection && routeAhead > 1.2 && routeAhead < 6.4 && Math.abs(placementProjection.lateral) < activeRoute.streetWidth * .62) {
     groundPoint.copy(placementProjection.point);
     placementProjection = projectPointToRoute(groundPoint, activeRoute);
@@ -1602,17 +2761,18 @@ function updatePointer(event) {
 
 function isValidPlacement(point, announce = true) {
   const projection = projectPointToRoute(point, activeRoute);
-  const routeAhead = projection ? projection.along - routeState.distance : -Infinity;
-  const aheadOfCat = routeAhead > 1.45 && routeAhead < activeRoute.totalLength - routeState.distance - .35;
+  const targetWalker = getPlacementTarget();
+  const routeAhead = routeAheadForWalker(projection, targetWalker);
+  const aheadOfTarget = routeAhead > 1.45 && routeAhead < routeRemainingForWalker(targetWalker) - .35;
   const nearCorner = Boolean(projection && activeRoute.segments.slice(0, -1)
     .some(segment => Math.abs(projection.along - segment.endDistance) < 1.25));
   const withinRoad = Boolean(projection && Math.abs(projection.lateral) < activeRoute.streetWidth * .5 - ghost.userData.radius * .38);
   const hasSpace = obstacles.every(o => Math.hypot(point.x - o.position.x, point.z - o.position.z) > o.userData.radius + ghost.userData.radius + .18);
   const available = stocks[selectedType] > 0;
-  const valid = aheadOfCat && withinRoad && !nearCorner && hasSpace && available;
+  const valid = aheadOfTarget && withinRoad && !nearCorner && hasSpace && available;
   if (!valid && announce) {
     if (!available) showToast('もう使い切ったみたい');
-    else if (!aheadOfCat) showToast('こむぎの前に置いてね');
+    else if (!aheadOfTarget) showToast(`${RESIDENT_CONFIG[selectedResidentId].name}の進む先に置いてね`);
     else if (nearCorner) showToast('曲がり角から少し離してね');
     else if (!hasSpace) showToast('もう少し離して置こう');
     else showToast('道の上に置いてね');
@@ -1621,7 +2781,7 @@ function isValidPlacement(point, announce = true) {
 }
 
 function placeSelected() {
-  if (phase !== 'playing' || !isValidPlacement(groundPoint)) return;
+  if (phase !== 'playing' || selectedAction !== 'block' || !isValidPlacement(groundPoint)) return;
   const projection = projectPointToRoute(groundPoint, activeRoute);
   const obstacle = createObstacle(selectedType);
   obstacle.position.set(groundPoint.x, .02, groundPoint.z);
@@ -1629,6 +2789,7 @@ function placeSelected() {
   obstacle.scale.multiplyScalar(.01);
   obstacle.userData.spawn = 0;
   obstacle.userData.placedAt = elapsed;
+  obstacle.userData.hitResidents = new Set();
   obstacle.userData.baseScale = selectedType === 'cow' ? .78 : selectedType === 'goat' ? .76 : 1;
   obstacle.userData.baseY = obstacle.position.y;
   obstacle.userData.pathDistance = projection.along;
@@ -1648,8 +2809,10 @@ function placeSelected() {
 }
 
 function selectItem(type) {
+  if (!(type in stocks)) return;
   if (stocks[type] <= 0) { showToast('もう使い切ったみたい'); return; }
   selectedType = type;
+  setSelectedAction('block', false);
   document.querySelectorAll('.item-card').forEach(el => el.classList.toggle('is-selected', el.dataset.item === type));
   setGhost(type);
   playSound('select');
@@ -1658,9 +2821,181 @@ function selectItem(type) {
 function updateStockUI() {
   Object.entries(stocks).forEach(([type, count]) => {
     const stock = document.querySelector(`[data-stock="${type}"]`);
-    stock.textContent = Number.isFinite(count) ? count : '∞';
-    document.querySelector(`[data-item="${type}"]`).classList.toggle('is-empty', count <= 0);
+    if (stock) stock.textContent = Number.isFinite(count) ? count : '∞';
+    document.querySelector(`[data-item="${type}"]`)?.classList.toggle('is-empty', count <= 0);
   });
+}
+
+function setSelectedAction(action, announce = true) {
+  if (!['block', 'poke', 'flick'].includes(action)) return;
+  selectedAction = action;
+  app.dataset.action = action;
+  actionButtons.forEach(button => {
+    const selected = button.dataset.action === action;
+    button.classList.toggle('is-selected', selected);
+    button.setAttribute('aria-pressed', String(selected));
+  });
+  if (ghost) ghost.visible = false;
+  directTouchHint?.classList.toggle('is-hidden', action === 'block');
+  if (directTouchHintIcon) directTouchHintIcon.textContent = action === 'flick' ? '✋' : '☝';
+  if (directTouchHintTitle) directTouchHintTitle.textContent = action === 'flick' ? '好きな子をつかんでみる' : '好きな子を直接つんつん';
+  if (directTouchHintDetail) directTouchHintDetail.textContent = action === 'flick' ? '動かして、離すとぽーん！' : 'ほっぺ／おなか';
+  if (actionHelp) {
+    actionHelp.textContent = action === 'block'
+      ? '三人の進む道に置く'
+      : action === 'poke' ? 'ほっぺ・お腹を直接タップ' : 'キャラをつかんで、動かして離す';
+  }
+  if (announce) {
+    const labels = { block: '道をふさいで、むっとさせよう', poke: 'ほっぺやお腹をつんつん', flick: 'キャラをつかんで、離すとふわぽーん！' };
+    showToast(labels[action]);
+    playSound('select');
+  }
+}
+
+function selectResident(id, focus = true) {
+  if (!residentById.has(id)) return;
+  selectedResidentId = id;
+  const config = RESIDENT_CONFIG[id];
+  if (activeResidentName) activeResidentName.textContent = config.name;
+  if (targetMarkerName) targetMarkerName.textContent = config.name;
+  if (targetMarker) targetMarker.dataset.characterTarget = id;
+  residentCards.forEach(card => {
+    const selected = card.dataset.residentCard === id;
+    card.classList.toggle('is-selected', selected);
+    card.classList.toggle('is-targeted', selected);
+    card.setAttribute('aria-pressed', String(selected));
+    card.setAttribute('aria-current', selected ? 'true' : 'false');
+  });
+  if (targetStatus) targetStatus.textContent = `いたずらする相手は、${config.name}です`;
+  if (focus && phase === 'playing') {
+    if (manualCamera.enabled) {
+      residentFocusTimer = 0;
+      cameraCutPending = false;
+    } else {
+      residentFocusTimer = 3.2;
+      cameraCutPending = true;
+    }
+  }
+  updateIrritationUI();
+}
+
+function updateTargetMarker() {
+  if (!targetMarker) return;
+  const selected = residentById.get(selectedResidentId) || residentWalkers[0];
+  const target = selected.object;
+  const hiddenByAction = Boolean(residentAction || directPokeAction || catAction);
+  if (phase !== 'playing' || selectedAction === 'block' || hiddenByAction || !target.visible) {
+    targetMarker.hidden = true;
+    return;
+  }
+  const markerPoint = target.position.clone();
+  markerPoint.y += target.userData.type === 'cat' ? 1.65 : 2.05;
+  markerPoint.project(camera);
+  const x = (markerPoint.x * .5 + .5) * 100;
+  const y = (-markerPoint.y * .5 + .5) * 100;
+  const onScreen = markerPoint.z > -1 && markerPoint.z < 1 && x > 3 && x < 97 && y > 8 && y < 91;
+  targetMarker.hidden = !onScreen;
+  if (!onScreen) return;
+  targetMarker.style.setProperty('--target-x', `${x.toFixed(2)}%`);
+  targetMarker.style.setProperty('--target-y', `${y.toFixed(2)}%`);
+  const grabbing = heldResident?.target === target;
+  targetMarker.classList.toggle('is-grabbing', grabbing);
+  targetMarkerName.textContent = grabbing ? 'つかみ中… はなして！' : `${RESIDENT_CONFIG[selected.id].name}にタッチ`;
+}
+
+function moodDescription(mood, ready) {
+  if (ready) return 'ごほうび待ち！';
+  if (mood >= 82) return 'むぅ限界！';
+  if (mood >= 58) return 'かなりむすっ';
+  if (mood >= 28) return 'ちょっと不満';
+  return 'ごきげん';
+}
+
+function renderResidentProgress(snapshot, event = { type: 'render' }) {
+  residentCards.forEach(card => {
+    const resident = snapshot[card.dataset.residentCard];
+    if (!resident) return;
+    const moodFill = card.querySelector('[data-mood-fill]');
+    const moodValue = card.querySelector('[data-mood-value]');
+    const bondFill = card.querySelector('[data-bond-fill]');
+    const bondValue = card.querySelector('[data-bond-value]');
+    const bondTrack = card.querySelector('.bond-level');
+    const rewardState = card.querySelector('[data-reward-state]');
+    const moodTrack = card.querySelector('.character-mood');
+    if (moodFill) moodFill.style.width = `${resident.mood}%`;
+    if (moodValue) moodValue.textContent = `${Math.round(resident.mood)}%`;
+    if (moodTrack) moodTrack.setAttribute('aria-valuenow', String(Math.round(resident.mood)));
+    if (bondFill) bondFill.style.width = `${resident.bond}%`;
+    if (bondValue) bondValue.textContent = `♥ ${bondLevel(resident.bond)}`;
+    if (bondTrack) bondTrack.setAttribute('aria-label', `${resident.name}のなかよしレベル ${bondLevel(resident.bond)}`);
+    if (rewardState) {
+      rewardState.textContent = resident.rewardReady ? resident.favoriteTreat : `${resident.rewardAt}%で解放`;
+      rewardState.classList.toggle('is-ready', resident.rewardReady);
+      rewardState.dataset.rewardReady = String(resident.rewardReady);
+    }
+    card.dataset.mood = String(Math.round(resident.mood));
+    card.dataset.bond = String(Math.round(resident.bond));
+    card.dataset.rewardReady = String(resident.rewardReady);
+    card.setAttribute('aria-label', `${resident.name}、むぅ度${Math.round(resident.mood)}パーセント、なかよしレベル${bondLevel(resident.bond)}${resident.rewardReady ? '、ごほうびを渡せます' : ''}`);
+    card.classList.toggle('is-reward-ready', resident.rewardReady);
+  });
+  const readyResidents = Object.values(snapshot).filter(resident => resident.rewardReady);
+  if (rewardCount) rewardCount.textContent = String(readyResidents.length);
+  if (rewardTray) {
+    rewardTray.hidden = readyResidents.length === 0;
+    rewardTray.classList.toggle('is-open', readyResidents.length > 0);
+  }
+  document.querySelectorAll('[data-give-treat]').forEach(button => {
+    const resident = snapshot[button.dataset.giveTreat];
+    const ready = Boolean(resident?.rewardReady);
+    button.hidden = !ready;
+    button.disabled = !ready;
+    button.setAttribute('aria-disabled', String(!ready));
+    button.classList.toggle('is-locked', !ready);
+    button.classList.toggle('is-unlocked', ready);
+    button.classList.toggle('is-ready', ready);
+    const label = button.querySelector('[data-treat-label]');
+    if (label && resident) label.textContent = resident.favoriteTreat;
+    const detail = button.querySelector('small');
+    if (detail && resident) detail.textContent = ready ? `${resident.name}にあげる` : `${resident.name}はまだごほうび待ちじゃない`;
+    const actionLabel = button.querySelector(':scope > i');
+    if (actionLabel) actionLabel.textContent = ready ? 'あげる' : 'LOCK';
+    if (resident) button.setAttribute('aria-label', ready
+      ? `${resident.favoriteTreat}を${resident.name}にあげる`
+      : `${resident.name}のごほうびはまだ解放されていません`);
+  });
+  if (event.type === 'irritate' && event.becameReady) {
+    const resident = snapshot[event.id];
+    if (rewardTray) rewardTray.open = true;
+    showToast(`${resident.name}のごほうびが解放！`);
+    createReactionBurst('ごほうび解放！', resident.color);
+    sound.sfx('goal');
+  }
+  updateIrritationUI(snapshot[selectedResidentId]);
+}
+
+function giveTreatToResident(id) {
+  if (phase !== 'playing' && phase !== 'result') return;
+  const result = residentProgress.giveTreat(id);
+  if (!result) {
+    showToast('もう少しちょっかいを出すと、ごほうびを渡せるよ');
+    return;
+  }
+  treatsGivenThisRun += 1;
+  selectResident(id, true);
+  const walker = residentById.get(id);
+  walker.object.userData.rewardPulse = 1;
+  if (id === 'komugi') {
+    catMood = result.resident.mood;
+    calmCat();
+  }
+  showSpeech(`${result.treat}、だいすき！`);
+  showToast(`${result.resident.name}との関係 +${result.bondGain}`);
+  createReactionBurst(`♥ +${result.bondGain}`, result.resident.color);
+  spawnCuteBurst(result.resident.color, 24, walker.object.position);
+  sound.sfx('goal');
+  sound.voice(result.resident.type, 0);
+  navigator.vibrate?.([18, 24, 18]);
 }
 
 function showToast(message) {
@@ -1736,6 +3071,224 @@ function calmCat() {
   setCatExpression(catMood > 24 ? 'angry' : 'neutral', Math.max(.25, catMood / 70));
 }
 
+function setResidentExpression(target, expression = 'neutral', intensity = 1) {
+  if (target === cat) {
+    setCatExpression(expression, intensity);
+    return;
+  }
+  const u = target.userData;
+  [
+    'body','belly','head','cheekL','cheekR','earL','earR','armL','armR','beard','cane',
+    'eyeL','eyeR','browL','browR','mouthL','mouthR','pout'
+  ].forEach(name => restorePart(u, name));
+  const mood = residentProgress.state[u.residentId]?.mood ?? 0;
+  const pulse = THREE.MathUtils.clamp(intensity, 0, 1.7);
+  const scaleFromRest = (name, x, y, z = 1) => {
+    const part = u[name];
+    const rest = u.rest?.[name]?.scale;
+    if (part && rest) part.scale.set(rest.x * x, rest.y * y, rest.z * z);
+  };
+  if (u.mouthL) u.mouthL.visible = expression === 'neutral' || expression === 'surprised';
+  if (u.mouthR) u.mouthR.visible = expression === 'neutral' || expression === 'surprised';
+  if (u.pout) u.pout.visible = expression === 'angry' || expression === 'impact';
+  if (expression === 'surprised') {
+    if (u.head) u.head.scale.multiply(new THREE.Vector3(1.04, 1.08, 1.04));
+    if (u.earL) u.earL.rotation.z -= .16;
+    if (u.earR) u.earR.rotation.z += .16;
+    scaleFromRest('eyeL', 1.22, 1.72); scaleFromRest('eyeR', 1.22, 1.72);
+    if (u.browL) { u.browL.position.y += .11; u.browL.rotation.z *= .35; }
+    if (u.browR) { u.browR.position.y += .11; u.browR.rotation.z *= .35; }
+  } else if (expression === 'angry' || expression === 'impact') {
+    if (u.head) u.head.rotation.z = Math.sin(elapsed * 8) * .025 * pulse;
+    if (u.cheekL) u.cheekL.scale.multiply(new THREE.Vector3(1.12 + mood * .003, 1.08, 1.08));
+    if (u.cheekR) u.cheekR.scale.multiply(new THREE.Vector3(1.12 + mood * .003, 1.08, 1.08));
+    if (u.earL) u.earL.rotation.z += .2 * pulse;
+    if (u.earR) u.earR.rotation.z -= .2 * pulse;
+    scaleFromRest('eyeL', 1.08, expression === 'impact' ? .22 : Math.max(.48, .82 - pulse * .16));
+    scaleFromRest('eyeR', 1.08, expression === 'impact' ? .22 : Math.max(.48, .82 - pulse * .16));
+    if (u.browL) { u.browL.rotation.z += .38 * pulse; u.browL.position.y -= .045; }
+    if (u.browR) { u.browR.rotation.z -= .38 * pulse; u.browR.position.y -= .045; }
+    scaleFromRest('pout', 1 + pulse * .28, expression === 'impact' ? .62 : .82);
+    if (u.beard) u.beard.rotation.z = Math.sin(elapsed * 10) * .035 * pulse;
+    if (u.cane) u.cane.rotation.z = Math.sin(elapsed * 12) * .06 * pulse;
+  } else {
+    scaleFromRest('eyeL', 1, .94); scaleFromRest('eyeR', 1, .94);
+  }
+}
+
+function calmResident(target) {
+  if (target === cat) {
+    calmCat();
+    return;
+  }
+  const mood = residentProgress.state[target.userData.residentId]?.mood ?? 0;
+  setResidentExpression(target, mood > 25 ? 'angry' : 'neutral', Math.max(.25, mood / 70));
+}
+
+function anyResidentBusy() {
+  return Boolean(catAction || directPokeAction || residentAction || heldResident);
+}
+
+const RESIDENT_LINES = {
+  komugi: {
+    poke: ['ほっぺ、つぶれちゃう…！', 'おなかはだめぇ…！', 'むぅ…またつついた！'],
+    flick: ['にゃっ！？', 'ぽーんしないでぇ！', 'いま飛んだよね…！？'],
+    throw: ['おそらを飛んだぁ…！', 'ふわぽーん禁止っ！', 'ちゃんと受け止めてよぉ！'],
+    block: ['そこ通りたいの…！', 'また通せんぼ！？'],
+  },
+  mochiushi: {
+    poke: ['ほっぺが、もちぃ…', 'ぷにぷには見せものじゃないよぉ', 'おなか、ぽよんってした…！'],
+    flick: ['もっちーーん！？', '転がっちゃうよぉ！', 'ぼく、意外と飛ぶ…！'],
+    throw: ['もちぃぃ〜〜ん！', 'ぼく、空飛ぶおもちじゃないよぉ', '着地でまた、ぽよんってした…！'],
+    block: ['道がせまいよぉ…', 'むぎゅっと詰まったぁ…'],
+  },
+  mofujii: {
+    poke: ['ひげをつつくでない…！', 'わしのほっぺは年季ものじゃ', 'むぅ、元気な指じゃの'],
+    flick: ['杖より先に飛んだぞい！', 'ほっほ、やりおる…！', '腰にはやさしくのぉ！'],
+    throw: ['空から町を見てしもうたわい！', '杖もいっしょに頼むぞい！', 'ほっほ、なかなかの放物線じゃ'],
+    block: ['急がば回れというがの…', 'この道、通れんぞい'],
+  },
+};
+
+function startResidentAction(target, kind, zone = 'belly', event = null, obstacle = null, options = {}) {
+  if (phase !== 'playing' || anyResidentBusy()) return false;
+  const residentId = target.userData.residentId;
+  const walker = residentById.get(residentId);
+  if (!walker) return false;
+  if (kind === 'poke') {
+    if (pokeCharges <= 0 || pokeLockout > 0) {
+      showToast(pokeLockout > 0 ? `${RESIDENT_CONFIG[residentId].name}が指を警戒中…！` : 'ぷに力をちょっと回復中');
+      sound.sfx('select');
+      return true;
+    }
+    pokeChain = elapsed - lastPokeAt < 1.15 ? Math.min(3, pokeChain + 1) : 1;
+    lastPokeAt = elapsed;
+    pokeCharges--; pokeRecharge = 0;
+    if (pokeChain >= 3) pokeLockout = 2;
+    directPokes++;
+    touchCountLabel.textContent = `×${directPokes}`;
+    updatePokeEnergyUI();
+  }
+  selectResident(residentId, false);
+  const belly = zone === 'belly';
+  const side = zone === 'cheekL' ? -1 : zone === 'cheekR' ? 1 : (Math.random() < .5 ? -1 : 1);
+  const amount = kind === 'throw' ? 28 : kind === 'flick' ? 24 : kind === 'block' ? 18 : belly ? 9 : 7;
+  const result = residentProgress.irritate(residentId, kind, amount);
+  if (residentId === 'komugi') catMood = result.resident.mood;
+  const frame = sampleRouteAtDistance(activeRoute, walker.state.distance);
+  residentAction = {
+    target, walker, residentId, kind, zone, belly, side, obstacle,
+    time: 0,
+    duration: options.duration ?? (kind === 'throw' ? 1.68 : kind === 'flick' ? 1.38 : kind === 'block' ? 1.16 : belly ? .96 : .78),
+    basePosition: options.returnPosition?.clone() || target.position.clone(), baseYaw: options.baseYaw ?? target.rotation.y,
+    launchPosition: options.launchPosition?.clone() || target.position.clone(),
+    throwVelocity: options.throwVelocity?.clone() || new THREE.Vector3(),
+    tangent: frame.tangent.clone(), normal: frame.normal.clone(),
+    hiddenResidents: residentWalkers.filter(resident => resident.object !== target).map(resident => resident.object),
+  };
+  residentAction.hiddenResidents.forEach(resident => { resident.visible = false; });
+  target.userData.actionBusy = true;
+  residentFocusTimer = residentAction.duration + .7;
+  cameraCutPending = true;
+  app.classList.add('is-poke-reaction');
+  const lines = RESIDENT_LINES[residentId]?.[kind] || ['むぅ…！'];
+  showSpeech(lines[(result.resident.interactionCount - 1) % lines.length]);
+  const word = kind === 'throw' ? 'ふわぽーーん！' : kind === 'flick' ? 'ぽーーん！' : kind === 'block' ? 'むぎゅっ！' : belly ? 'ぽよん！' : 'ぷにっ！';
+  showTouchRipple(event, word, belly);
+  createReactionBurst(word, result.resident.color);
+  spawnCuteBurst(result.resident.color, kind === 'throw' ? 24 : kind === 'flick' ? 18 : 9, target.position);
+  sound.sfx(kind === 'throw' || kind === 'flick' ? 'impact' : belly ? 'bellyPoke' : 'cheekPoke');
+  sound.voice(target.userData.type, result.resident.mood);
+  navigator.vibrate?.(kind === 'throw' ? [16, 18, 28, 18, 38] : kind === 'flick' ? [24, 18, 42] : kind === 'block' ? [18, 20, 28] : 12);
+  totalBoops += kind === 'poke' ? 1 : 0;
+  totalFlicks += kind === 'flick' || kind === 'throw' ? 1 : 0;
+  score += kind === 'throw' ? 48 : kind === 'flick' ? 34 : kind === 'block' ? 22 : belly ? 14 : 10;
+  liveScore.textContent = String(score).padStart(4, '0');
+  return true;
+}
+
+function updateResidentAction(dt) {
+  if (!residentAction) return false;
+  const action = residentAction;
+  const target = action.target;
+  const u = target.userData;
+  action.time += dt;
+  const progress = THREE.MathUtils.clamp(action.time / action.duration, 0, 1);
+  const pulse = Math.sin(progress * Math.PI);
+  ['body','belly','head','cheekL','cheekR','earL','earR','leftEar','rightEar','innerL','innerR','armL','armR','beard','cane'].forEach(name => restorePart(u, name));
+  target.position.copy(action.basePosition);
+  target.rotation.set(0, action.baseYaw, 0);
+  u.model.position.set(0, 0, 0);
+  u.model.rotation.set(0, 0, 0);
+  u.model.scale.set(1, 1, 1);
+
+  if (action.kind === 'throw') {
+    const flightTime = action.time;
+    const returnEase = THREE.MathUtils.smoothstep(progress, .56, .96);
+    setResidentExpression(target, progress < .68 ? 'surprised' : 'angry', 1.35);
+    target.position.copy(action.launchPosition).addScaledVector(action.throwVelocity, flightTime);
+    target.position.y += -2.95 * flightTime * flightTime;
+    target.position.lerp(action.basePosition, returnEase);
+    target.position.y = Math.max(action.basePosition.y, target.position.y);
+    const spinFade = 1 - returnEase;
+    target.rotation.z = -action.side * Math.sin(progress * Math.PI) * .72 * spinFade;
+    u.model.rotation.y = action.side * progress * Math.PI * (2.2 + Math.min(1.2, action.throwVelocity.length() * .08)) * spinFade;
+    const airPulse = Math.sin(progress * Math.PI);
+    u.model.scale.set(1 + airPulse * .11, 1 - airPulse * .14, 1 + airPulse * .1);
+    if (progress > .78 && !action.landed) {
+      action.landed = true;
+      sound.sfx('bellyPoke');
+      cameraShake = Math.max(cameraShake, .045);
+      spawnCuteBurst(RESIDENT_CONFIG[action.residentId].color, 8, action.basePosition);
+    }
+  } else if (action.kind === 'flick') {
+    setResidentExpression(target, progress < .2 ? 'surprised' : 'angry', 1.25);
+    target.position.addScaledVector(action.normal, action.side * pulse * (target === cat ? 1.05 : 1.32));
+    target.position.addScaledVector(action.tangent, -pulse * .4 * action.walker.direction);
+    target.position.y = Math.pow(pulse, .72) * (target === introCow ? .72 : .86);
+    target.rotation.z = -action.side * pulse * (target === introCow ? 1.25 : 1.75);
+    u.model.rotation.y = action.side * progress * Math.PI * 1.2;
+    u.model.scale.set(1 + pulse * .1, 1 - pulse * .13, 1 + pulse * .08);
+  } else if (action.kind === 'block') {
+    setResidentExpression(target, progress < .25 ? 'surprised' : 'angry', 1.05);
+    target.position.addScaledVector(action.tangent, -pulse * .28 * action.walker.direction);
+    target.position.y = Math.abs(Math.sin(progress * Math.PI * 3)) * (1 - progress) * .12;
+    target.rotation.z = action.side * Math.sin(progress * Math.PI * 5) * .06;
+    if (action.obstacle) {
+      action.obstacle.userData.bump = Math.max(action.obstacle.userData.bump || 0, 1 - progress);
+      action.obstacle.rotation.z += action.side * pulse * .025;
+    }
+  } else {
+    setResidentExpression(target, progress < .25 ? 'surprised' : 'angry', .9);
+    if (action.belly && u.body) {
+      const rest = u.rest.body.scale;
+      u.body.scale.set(rest.x * (1 + pulse * .14), rest.y * (1 - pulse * .12), rest.z * (1 + pulse * .1));
+      if (u.belly && u.rest.belly) u.belly.scale.copy(u.rest.belly.scale).multiply(new THREE.Vector3(1 + pulse * .24, 1 - pulse * .16, 1 + pulse * .25));
+      target.position.y = pulse * .12;
+    } else {
+      const cheek = action.side < 0 ? u.cheekL : u.cheekR;
+      const cheekRest = action.side < 0 ? u.rest.cheekL : u.rest.cheekR;
+      if (cheek && cheekRest) cheek.scale.copy(cheekRest.scale).multiply(new THREE.Vector3(1 + pulse * .7, 1 + pulse * .35, 1 + pulse * .22));
+      if (u.head) u.head.rotation.z = -action.side * pulse * .16;
+      target.position.addScaledVector(action.normal, -action.side * pulse * .06);
+    }
+  }
+
+  if (progress >= 1) {
+    ['body','belly','head','cheekL','cheekR','earL','earR','leftEar','rightEar','innerL','innerR','armL','armR','beard','cane'].forEach(name => restorePart(u, name));
+    target.position.copy(action.basePosition);
+    target.rotation.set(0, action.baseYaw, 0);
+    u.model.position.set(0, 0, 0); u.model.rotation.set(0, 0, 0); u.model.scale.set(1, 1, 1);
+    target.userData.actionBusy = false;
+    action.hiddenResidents.forEach(resident => { resident.visible = true; });
+    residentAction = null;
+    cameraCutPending = true;
+    app.classList.remove('is-poke-reaction');
+    calmResident(target);
+  }
+  return true;
+}
+
 const REACTION_DATA = {
   cone: { duration: 3.6, name: 'コーンに、むっ', word: 'こてん！', mood: 17, lines: ['むっ…', 'そこ、どいて…', 'またコーン…！'] },
   box: { duration: 4.2, name: 'おでこ、こつん', word: 'こつん！', mood: 25, lines: ['びっくりした…！', 'むぅぅ…！', 'この箱ぉ…！'] },
@@ -1750,20 +3303,24 @@ const CUTE_UNLOCKS = [
 ];
 
 function updateMoodTierUI() {
-  moodTierEls.forEach(element => element.classList.toggle('is-unlocked', catMood >= Number(element.dataset.moodTier)));
+  const mood = residentProgress.state[selectedResidentId]?.mood ?? catMood;
+  moodTierEls.forEach(element => element.classList.toggle('is-unlocked', mood >= Number(element.dataset.moodTier)));
 }
 
-function updateIrritationUI() {
-  meterFill.style.width = `${Math.max(7, catMood)}%`;
-  missionCount.textContent = String(Math.min(3, hits + directPokes));
-  muuLabel.textContent = catMood > 91 ? 'むぅ限界！' : catMood > 64 ? 'ほっぺ限界' : catMood > 30 ? 'かなりむすっ' : catMood > 0 ? 'ちょっとむっ' : 'まだごきげん';
-}
-
-function applyMood(delta) {
-  const previousMood = catMood;
-  catMood = Math.min(100, catMood + delta);
+function updateIrritationUI(resident = residentProgress.state[selectedResidentId]) {
+  if (!resident) return;
+  meterFill.style.width = `${Math.max(4, resident.mood)}%`;
+  const totalInteractions = Object.values(residentProgress.state).reduce((sum, item) => sum + item.interactionCount, 0);
+  missionCount.textContent = String(Math.min(3, totalInteractions));
+  muuLabel.textContent = `${resident.name}：${moodDescription(resident.mood, resident.rewardReady)}`;
   updateMoodTierUI();
-  updateIrritationUI();
+}
+
+function applyMood(delta, action = 'poke') {
+  const previousMood = catMood;
+  const result = residentProgress.irritate('komugi', action, delta);
+  catMood = result?.resident.mood ?? Math.min(100, catMood + delta);
+  updateIrritationUI(residentProgress.state.komugi);
   announceCuteUnlock(previousMood, catMood);
 }
 
@@ -1777,12 +3334,16 @@ function announceCuteUnlock(before, after) {
   sound.sfx('boop');
 }
 
+residentProgress.subscribe(renderResidentProgress);
+
 function registerHit(obstacle) {
   if (catAction || directPokeAction) return;
   ghost.visible = false;
   catAnticipation = 0;
   const data = REACTION_DATA[obstacle.userData.type] || REACTION_DATA.cone;
   obstacle.userData.hit = true;
+  obstacle.userData.hitResidents ||= new Set();
+  obstacle.userData.hitResidents.add('komugi');
   obstacle.userData.bump = 1;
   hits++;
   combo = elapsed - lastHitAt < 6.4 ? Math.min(combo + 1, 9) : 1;
@@ -1792,8 +3353,8 @@ function registerHit(obstacle) {
   const base = obstacle.userData.value || 18;
   score += Math.round(base * combo * (quick ? 1.5 : 1));
   const previousMood = catMood;
-  catMood = Math.min(100, catMood + data.mood);
-  updateMoodTierUI();
+  const progressResult = residentProgress.irritate('komugi', 'block', data.mood);
+  catMood = progressResult?.resident.mood ?? Math.min(100, catMood + data.mood);
   catStopTimer = data.duration;
   cameraShake = obstacle.userData.type === 'cow' ? .48 : .32;
   cameraReaction = data.duration + .45;
@@ -1850,7 +3411,7 @@ function boopCat() {
   catStopTimer += .16;
   cameraReaction = Math.max(cameraReaction, .75);
   score += 10 * combo;
-  applyMood(3);
+  applyMood(3, 'poke');
   liveScore.textContent = String(score).padStart(4, '0');
   meterFill.style.width = `${Math.max(7, catMood)}%`;
   boopRemain.textContent = `×${boopsRemaining}`;
@@ -1892,7 +3453,7 @@ function startDirectPoke(zone, event) {
   directPokes++; totalBoops++;
   const multiplier = [1,1,1.25,1.5][pokeChain];
   score += Math.round((belly ? 10 : 7) * multiplier);
-  applyMood(belly ? 5 : 3);
+  applyMood(belly ? 5 : 3, 'poke');
   liveScore.textContent = String(score).padStart(4, '0');
   meterFill.style.width = `${Math.max(7, catMood)}%`;
   touchCountLabel.textContent = `×${directPokes}`;
@@ -1985,10 +3546,10 @@ function createReactionBurst(word, color = '#e56f51') {
   setTimeout(() => div.remove(), 940);
 }
 
-function spawnCuteBurst(color, count) {
+function spawnCuteBurst(color, count, origin = cat.position) {
   for (let i = 0; i < count; i++) {
     const material = new THREE.MeshBasicMaterial({ color: i % 3 === 0 ? '#fff1c8' : color, transparent: true, opacity: .95 });
-    const particle = mesh(geo.sphereLow, material, [cat.position.x, 1.6 + Math.random() * .8, cat.position.z - .2], [.055, .055, .055], null, false);
+    const particle = mesh(geo.sphereLow, material, [origin.x, origin.y + 1.15 + Math.random() * .8, origin.z - .2], [.055, .055, .055], null, false);
     scene.add(particle);
     particles.push({ mesh: particle, life: .65 + Math.random() * .45, maxLife: 1.1, velocity: new THREE.Vector3((Math.random() - .5) * 2.3, 1.2 + Math.random() * 1.5, (Math.random() - .5) * 1.6) });
   }
@@ -2012,20 +3573,98 @@ function playSound(type) {
   sound.sfx(type === 'bump' ? 'impact' : type);
 }
 
+function resetResidentWalkers() {
+  const starts = { komugi: 0, mochiushi: .31, mofujii: .73 };
+  residentWalkers.forEach(walker => {
+    walker.direction = walker.id === 'mofujii' ? -1 : 1;
+    walker.state.distance = activeRoute.totalLength * starts[walker.id];
+    walker.state.lateral = walker.lane;
+    walker.state.segmentIndex = sampleRouteAtDistance(activeRoute, walker.state.distance).segmentIndex;
+    walker.blockCooldown = 0;
+    walker.object.userData.actionBusy = false;
+    const frame = sampleRouteAtDistance(activeRoute, walker.state.distance);
+    walker.object.position.copy(frame.position).addScaledVector(frame.normal, walker.lane);
+    walker.object.position.y = 0;
+    walker.object.rotation.set(0, frame.yaw + (walker.direction < 0 ? Math.PI : 0), 0);
+    walker.object.visible = true;
+    walker.object.scale.setScalar(walker.object.userData.baseScale);
+    walker.object.userData.model.position.set(0, 0, 0);
+    walker.object.userData.model.rotation.set(0, 0, 0);
+    walker.object.userData.model.scale.set(1, 1, 1);
+    calmResident(walker.object);
+  });
+}
+
+function updateTownResidents(dt, t) {
+  residentWalkers.slice(1).forEach((walker, index) => {
+    const target = walker.object;
+    walker.blockCooldown = Math.max(0, (walker.blockCooldown || 0) - dt);
+    if (heldResident?.target === target) return;
+    if (residentAction?.target === target) {
+      animateCharacter(target, t + index * .73, true);
+      return;
+    }
+    const nextObstacle = obstacles
+      .map(obstacle => ({ obstacle, delta: walker.direction * ((obstacle.userData.pathDistance ?? -99) - walker.state.distance) }))
+      .filter(item => item.delta > 0 && item.delta < 2.1 && !item.obstacle.userData.hitResidents?.has(walker.id))
+      .sort((a, b) => a.delta - b.delta)[0];
+    if (nextObstacle && walker.blockCooldown <= 0) {
+      const lateralGap = Math.abs((nextObstacle.obstacle.userData.pathLateral ?? 0) - walker.lane);
+      const contact = walker.object.userData.radius + nextObstacle.obstacle.userData.radius;
+      if (nextObstacle.delta < 1.05 && lateralGap < contact + .18 && !anyResidentBusy()) {
+        nextObstacle.obstacle.userData.hitResidents ||= new Set();
+        nextObstacle.obstacle.userData.hitResidents.add(walker.id);
+        walker.blockCooldown = 2.2;
+        hits += 1;
+        if (startResidentAction(target, 'block', 'belly', null, nextObstacle.obstacle)) return;
+      }
+    }
+    const minDistance = 1.2;
+    const maxDistance = Math.max(minDistance + 1, activeRoute.totalLength - 1.2);
+    walker.state.distance += dt * walker.speed * walker.direction;
+    if (walker.state.distance >= maxDistance) { walker.state.distance = maxDistance; walker.direction = -1; }
+    if (walker.state.distance <= minDistance) { walker.state.distance = minDistance; walker.direction = 1; }
+    const frame = sampleRouteAtDistance(activeRoute, walker.state.distance);
+    walker.state.segmentIndex = frame.segmentIndex;
+    const laneWander = Math.sin(t * .42 + index * 2.4) * .08;
+    walker.state.lateral = THREE.MathUtils.lerp(walker.state.lateral, walker.lane + laneWander, 1 - Math.exp(-dt * 2));
+    target.position.copy(frame.position).addScaledVector(frame.normal, walker.state.lateral);
+    const cadence = (walker.id === 'mochiushi' ? 5.4 : 4.2) + walker.speed * 2;
+    const step = Math.sin(t * cadence + index * 1.7);
+    target.position.y = Math.abs(step) * (walker.id === 'mochiushi' ? .035 : .025);
+    const desiredYaw = frame.yaw + (walker.direction < 0 ? Math.PI : 0);
+    const yawDelta = Math.atan2(Math.sin(desiredYaw - target.rotation.y), Math.cos(desiredYaw - target.rotation.y));
+    target.rotation.y += yawDelta * (1 - Math.exp(-dt * 4.2));
+    const u = target.userData;
+    if (u.footL && u.rest?.footL) u.footL.position.y = u.rest.footL.position.y + Math.max(0, step) * .045;
+    if (u.footR && u.rest?.footR) u.footR.position.y = u.rest.footR.position.y + Math.max(0, -step) * .045;
+    if (u.armL) u.armL.rotation.x = step * .18;
+    if (u.armR) u.armR.rotation.x = -step * .18;
+    calmResident(target);
+    animateCharacter(target, t + index * .73, true);
+  });
+}
+
 function resetGame(advanceStage = false) {
+  if (heldResident) cancelResidentGrab();
+  setManualCamera(false, false, false);
   obstacles.forEach(o => scene.remove(o));
   obstacles = [];
   loadStage(advanceStage ? stageIndex + 1 : stageIndex);
   particles.forEach(p => { scene.remove(p.mesh); p.mesh.material.dispose(); });
   particles.length = 0;
-  Object.assign(stocks, { cone: Infinity, box: 4, cow: 2, goat: 1 });
+  Object.keys(stocks).forEach(key => delete stocks[key]);
+  Object.assign(stocks, { cone: Infinity, box: 6 });
   selectedType = 'cone';
   document.querySelectorAll('.item-card').forEach(el => el.classList.toggle('is-selected', el.dataset.item === 'cone'));
   updateStockUI();
   setGhost('cone');
-  elapsed = 0; score = 0; hits = 0; combo = 1; maxCombo = 1; lastHitAt = -99; catStopTimer = 0; catMood = 0;
+  residentProgress.resetSession({ keepMood: advanceStage });
+  catMood = residentProgress.state.komugi.mood;
+  elapsed = 0; score = 0; hits = 0; combo = 1; maxCombo = 1; lastHitAt = -99; catStopTimer = 0;
   catAction = null; cameraReaction = 0; boopsRemaining = 0; totalBoops = 0; goalOrbit = 0; lastStepSign = 0;
-  directPokeAction = null; pokeCharges = 3; pokeRecharge = 0; pokeChain = 0; lastPokeAt = -99; pokeLockout = 0; directPokes = 0; pokeTutorial = true;
+  directPokeAction = null; residentAction = null; residentFocusTimer = 0; totalFlicks = 0; treatsGivenThisRun = 0;
+  pokeCharges = 3; pokeRecharge = 0; pokeChain = 0; lastPokeAt = -99; pokeLockout = 0; directPokes = 0; pokeTutorial = true;
   cameraMode = 0; cameraModeTimer = 0; cameraModeDuration = 3.6 + stageIndex * .25; cameraCutPending = true; catAnticipation = 0;
   app.classList.remove('is-reaction', 'is-impact', 'is-poke-reaction', 'is-cat-hover'); reactionPanel.hidden = true;
   clearTimeout(speechTimer); speech.classList.remove('is-visible'); speechText.textContent = 'むっ…';
@@ -2037,13 +3676,27 @@ function resetGame(advanceStage = false) {
   muuLabel.textContent = 'まだごきげん';
   liveScore.textContent = '0000';
   touchCountLabel.textContent = '×0'; updatePokeEnergyUI();
-  routeState.distance = 0; routeState.lateral = 0; routeState.segmentIndex = 0;
   const startFrame = sampleRouteAtDistance(activeRoute, 0);
   catRouteDirection.copy(startFrame.tangent); catRouteNormal.copy(startFrame.normal);
-  cat.position.copy(startFrame.position); cat.rotation.set(0, startFrame.yaw, 0); cat.scale.setScalar(cat.userData.baseScale); cat.userData.model.scale.set(1, 1, 1); cat.visible = true; calmCat();
+  resetResidentWalkers();
   destinationDistance.textContent = `${Math.ceil(activeRoute.totalLength)}m`;
-  introCow.visible = false; introGoat.visible = false;
   phase = 'playing';
+  setSelectedAction('poke', false);
+  selectResident('komugi', false);
+  const enteredStageIndex = stageIndex;
+  setTimeout(() => {
+    if (phase === 'playing' && stageIndex === enteredStageIndex) {
+      const theme = STAGE_THEMES[stageIndex];
+      showToast(compactViewport
+        ? `${theme.district}へ ようこそ`
+        : `${theme.district}｜${theme.lore}`);
+    }
+  }, 420);
+  if (advanceStage && manualCameraPreferred) {
+    setManualCamera(true, false, false);
+    resetManualCamera(false, true);
+    showToast('FREE視点をこの街にも引き継いだよ');
+  }
   resultScreen.hidden = true;
   pauseScreen.hidden = true;
 }
@@ -2057,12 +3710,19 @@ function startGame() {
 }
 
 function showIntro() {
+  if (heldResident) cancelResidentGrab();
+  setManualCamera(false, false);
   phase = 'intro';
-  catAction = null; directPokeAction = null; catStopTimer = 0; cameraReaction = 0;
+  catAction = null; directPokeAction = null; residentAction = null; catStopTimer = 0; cameraReaction = 0;
   cameraCutPending = true;
-  Object.keys(cat.userData.rest || {}).forEach(name => restorePart(cat.userData, name));
-  cat.userData.model.position.set(0,0,0); cat.userData.model.rotation.set(0,0,0); cat.userData.model.scale.set(1,1,1);
-  catMood = 0; calmCat();
+  residentProgress.resetSession();
+  catMood = residentProgress.state.komugi.mood;
+  residentWalkers.forEach(({ object }) => {
+    Object.keys(object.userData.rest || {}).forEach(name => restorePart(object.userData, name));
+    object.userData.model.position.set(0,0,0); object.userData.model.rotation.set(0,0,0); object.userData.model.scale.set(1,1,1);
+    object.userData.actionBusy = false;
+    calmResident(object);
+  });
   app.classList.add('is-intro'); app.classList.remove('is-reaction', 'is-impact', 'is-poke-reaction', 'is-cat-hover');
   reactionPanel.hidden = true;
   resultScreen.hidden = true; pauseScreen.hidden = true;
@@ -2076,6 +3736,7 @@ function showIntro() {
 
 function finishGame() {
   if (phase !== 'playing') return;
+  setManualCamera(false, false, false);
   phase = 'result'; ghost.visible = false;
   cameraCutPending = true;
   goalOrbit = 1;
@@ -2085,17 +3746,21 @@ function finishGame() {
   document.querySelector('#resultScore').textContent = score;
   document.querySelector('#resultBlocks').textContent = hits;
   document.querySelector('#resultCombo').textContent = `×${maxCombo}`;
-  document.querySelector('#resultBoops').textContent = totalBoops;
-  const irritationCount = hits + directPokes;
-  document.querySelector('#resultTitle').textContent = irritationCount >= 6 ? 'むぅ〜〜っ！' : irritationCount >= 3 ? 'むぅっ！' : 'すたすた♪';
+  document.querySelector('#resultBoops').textContent = totalBoops + totalFlicks;
+  const irritationCount = Object.values(residentProgress.state).reduce((sum, resident) => sum + resident.interactionCount, 0);
+  document.querySelector('#resultTitle').textContent = treatsGivenThisRun > 0 ? '仲直りできた！' : irritationCount >= 6 ? 'むぅ〜〜っ！' : irritationCount >= 3 ? 'むぅっ！' : 'すたすた♪';
   const arrival = STAGE_THEMES[stageIndex].destination;
-  document.querySelector('#resultMessage').textContent = irritationCount >= 6 ? 'こむぎは、ほっぺをふくらませている。' : irritationCount >= 3 ? 'ちょっと怒った顔も、かわいい。' : `こむぎはごきげんで${arrival}についた。`;
+  document.querySelector('#resultMessage').textContent = treatsGivenThisRun > 0
+    ? `ごほうびを${treatsGivenThisRun}回渡して、街のみんなと少し仲良くなった。`
+    : irritationCount >= 6 ? '街の三人は、まだちょっとむっとしている。ごほうびを渡して仲直りしよう。'
+      : irritationCount >= 3 ? 'ちょっと怒った三人の顔も、やっぱりかわいい。' : `三人はごきげんで${arrival}へ向かっている。`;
   setTimeout(() => { resultScreen.hidden = false; }, 650);
 }
 
 function togglePause(force) {
   if (!['playing', 'paused'].includes(phase)) return;
   const pause = force ?? phase === 'playing';
+  if (pause && heldResident) cancelResidentGrab();
   phase = pause ? 'paused' : 'playing';
   pauseScreen.hidden = !pause;
   document.querySelector('#pauseIcon').textContent = pause ? '▶' : 'Ⅱ';
@@ -2104,7 +3769,7 @@ function togglePause(force) {
 function animateCharacter(group, t, active = true) {
   if (!group.visible) return;
   const u = group.userData;
-  const catBusy = group === cat && Boolean(catAction || directPokeAction);
+  const catBusy = group === cat && Boolean(catAction || directPokeAction || residentAction?.target === cat || heldResident?.target === cat);
   const idle = Math.sin(t * 2.2 + group.position.x);
   if (u.model && !catBusy) u.model.scale.set(1 - idle * .006, 1 + idle * .009, 1 - idle * .006);
   if (u.head && !catBusy) u.head.rotation.z = idle * .025;
@@ -2120,7 +3785,7 @@ function animateCharacter(group, t, active = true) {
       u.rightEar.rotation.z -= Math.sin(t * 9) * .025;
     }
   }
-  const isReactingObstacle = catAction?.obstacle === group;
+  const isReactingObstacle = catAction?.obstacle === group || residentAction?.target === group;
   if (u.type === 'cow' && !isReactingObstacle) {
     const jiggle = Math.sin(t * 2.4 + group.position.x) * .018;
     const bodyRest = u.rest?.body?.scale || new THREE.Vector3(1.18,1.24,.92);
@@ -2130,6 +3795,12 @@ function animateCharacter(group, t, active = true) {
   if (u.type === 'goat' && !isReactingObstacle && u.cane) {
     u.cane.position.y = (u.caneBaseY ?? .82) + Math.max(0, Math.sin(t * 2.1)) * .025;
     u.beard.rotation.z = Math.sin(t * 1.7) * .018;
+  }
+  if (u.rewardPulse > .001 && !isReactingObstacle) {
+    u.rewardPulse *= .93;
+    const happy = Math.sin((1 - u.rewardPulse) * Math.PI * 7) * u.rewardPulse;
+    if (u.model) u.model.scale.multiplyScalar(1 + Math.max(0, happy) * .09);
+    group.position.y += Math.max(0, happy) * .08;
   }
 }
 
@@ -2276,6 +3947,10 @@ function updateCat(dt) {
     }
   }
   if (elapsed - lastPokeAt > 1.4) pokeChain = 0;
+  // A close-up prank on another resident is a deliberate play beat. Keeping
+  // Komugi still for that beat prevents the stage from ending while the player
+  // is looking at Mochiushi or Mofujii.
+  if (residentAction || heldResident?.target === cat) return;
   if (updateCatAction(dt)) return;
   if (updateDirectPokeAction(dt)) return;
   cat.rotation.z *= .8;
@@ -2311,7 +3986,7 @@ function updateCat(dt) {
     targetLateral *= THREE.MathUtils.smoothstep(distanceToTurn, .12, 1.35);
   }
   routeState.lateral = THREE.MathUtils.lerp(routeState.lateral, targetLateral, 1 - Math.exp(-dt * 2.8));
-  const walkSpeed = (.86 + Math.sin(elapsed * .72) * .07) * (1 - anticipation * .28);
+  const walkSpeed = (.58 + Math.sin(elapsed * .72) * .055) * (1 - anticipation * .28);
   const previousSegmentIndex = routeState.segmentIndex;
   routeState.distance = Math.min(activeRoute.totalLength, routeState.distance + dt * walkSpeed);
   const routeFrame = sampleRouteAtDistance(activeRoute, routeState.distance);
@@ -2384,6 +4059,62 @@ function updateCamera(dt) {
     desired.set(cat.position.x + Math.sin(goalOrbit) * 6.8, 4.8, cat.position.z + Math.cos(goalOrbit) * 6.8);
     look.set(cat.position.x, 1.35, cat.position.z);
     followSpeed = 2.2; desiredFov = 31;
+  } else if (heldResident) {
+    desired.copy(camera.position);
+    look.copy(heldResident.target.position);
+    look.y += heldResident.target.userData.type === 'cat' ? 1.35 : 1.72;
+    desiredFov = mobile ? 39 : 35;
+    followSpeed = 9;
+  } else if (residentAction) {
+    const target = residentAction.target;
+    const actionSide = residentAction.side || 1;
+    const largeResident = target.userData.type !== 'cat';
+    if (residentAction.kind === 'throw') {
+      // Cut to a high, route-aligned reaction shot. Keeping the close release
+      // angle let a throw toward the viewer fill the phone, while pulling that
+      // angle backwards could put a shop between the camera and a larger resident.
+      desired.copy(target.position)
+        .addScaledVector(residentAction.tangent, -residentAction.walker.direction * (mobile ? 10.5 : 12.5))
+        .addScaledVector(residentAction.normal, actionSide * (mobile ? .9 : 1.3));
+      desired.y = target.position.y + (mobile ? (largeResident ? 13.4 : 12.2) : (largeResident ? 11.8 : 10.7));
+      look.copy(target.position);
+      look.y += largeResident ? 1.55 : 1.3;
+      desiredFov = mobile ? (largeResident ? 47 : 45) : (largeResident ? 43 : 41);
+      followSpeed = 10;
+    } else {
+      const baseForward = mobile ? (largeResident ? 5.45 : 4.25) : (largeResident ? 6.2 : 4.8);
+      const routeClearance = routeRemainingForWalker(residentAction.walker);
+      const forwardDistance = Math.min(baseForward, Math.max(.95, routeClearance - 1.45));
+      // Stay inside the street corridor. The earlier wide lateral offset could
+      // put the close-up camera through shop walls when a resident reached a turn.
+      const sideDistance = (mobile ? (largeResident ? 1.18 : 1.5) : (largeResident ? 1.35 : 1.8))
+        + Math.max(0, baseForward - forwardDistance) * .15;
+      desired.copy(target.position)
+        .addScaledVector(residentAction.tangent, residentAction.walker.direction * forwardDistance)
+        .addScaledVector(residentAction.normal, actionSide * sideDistance);
+      desired.y = mobile ? (largeResident ? 4.65 : 3.6) : (largeResident ? 5.0 : 3.95);
+      look.copy(target.position);
+      look.y += residentAction.belly ? (largeResident ? 1.48 : 1.18) : (largeResident ? 1.82 : 1.72);
+      const endpointFovBoost = largeResident ? Math.min(7, Math.max(0, baseForward - forwardDistance) * 1.35) : 0;
+      desiredFov = residentAction.kind === 'flick'
+        ? (mobile ? (largeResident ? 45 : 34) : (largeResident ? 42 : 31)) + endpointFovBoost
+        : (mobile ? (largeResident ? 44 : 32) : (largeResident ? 41 : 30)) + endpointFovBoost;
+      followSpeed = 8.4;
+    }
+  } else if (phase === 'playing' && residentFocusTimer > 0 && !manualCamera.enabled && !catAction && !directPokeAction) {
+    residentFocusTimer = Math.max(0, residentFocusTimer - dt);
+    const selected = residentById.get(selectedResidentId) || residentWalkers[0];
+    const frame = sampleRouteAtDistance(activeRoute, selected.state.distance);
+    const largeResident = selected.object.userData.type !== 'cat';
+    const focusForward = mobile ? (largeResident ? 5.2 : 4.7) : (largeResident ? 5.8 : 5.3);
+    const focusSide = mobile ? (largeResident ? 1.25 : 1.8) : (largeResident ? 1.5 : 2.2);
+    desired.copy(selected.object.position)
+      .addScaledVector(frame.tangent, selected.direction * focusForward)
+      .addScaledVector(frame.normal, focusSide);
+    desired.y = mobile ? (largeResident ? 4.7 : 3.75) : (largeResident ? 5.0 : 4.2);
+    look.copy(selected.object.position); look.y += largeResident ? 1.58 : 1.42;
+    desiredFov = mobile ? (largeResident ? 43 : 33) : (largeResident ? 39 : 30);
+    followSpeed = 4.8;
   } else if (cameraReaction > 0 && catAction) {
     cameraReaction = Math.max(0, cameraReaction - dt);
     const reveal = 1 - cameraReaction / Math.max(.01, cameraReactionLength);
@@ -2403,6 +4134,16 @@ function updateCamera(dt) {
     desired.y = mobile ? 3.2 : 3.65;
     look.copy(cat.position); look.y = directPokeAction.belly ? 1.12 : 1.72;
     desiredFov = mobile ? 32 : 29; followSpeed = 8.2;
+  } else if (phase === 'playing' && manualCamera.enabled) {
+    getManualCameraFocus(look);
+    const horizontal = Math.cos(manualCamera.pitch) * manualCamera.distance;
+    desired.set(
+      look.x + Math.sin(manualCamera.yaw) * horizontal,
+      look.y + Math.sin(manualCamera.pitch) * manualCamera.distance,
+      look.z + Math.cos(manualCamera.yaw) * horizontal,
+    );
+    desiredFov = mobile ? 37 : 35;
+    followSpeed = manualCamera.dragging || manualCamera.touchGesture ? 11 : 4.8;
   } else {
     if (phase === 'playing') {
       cameraModeTimer += dt;
@@ -2451,7 +4192,7 @@ function updateCamera(dt) {
     }
   }
 
-  if (phase === 'playing' && !catAction && !directPokeAction && catAnticipation > .08) {
+  if (phase === 'playing' && !manualCamera.enabled && !catAction && !directPokeAction && catAnticipation > .08) {
     const anticipationEase = THREE.MathUtils.smoothstep(catAnticipation, .08, .92);
     desired.lerp(look, anticipationEase * .075);
     look.y += anticipationEase * .34;
@@ -2459,15 +4200,77 @@ function updateCamera(dt) {
     followSpeed += anticipationEase * 1.6;
   }
 
+  const resolveTownCameraCollision = (position, padding = .42) => {
+    const blockers = worldRoot?.userData.cameraBlockers || [];
+    for (let pass = 0; pass < 2; pass++) {
+      blockers.forEach(blocker => {
+        if (position.y > blocker.height + .8) return;
+        const dx = position.x - blocker.x;
+        const dz = position.z - blocker.z;
+        if (Math.abs(dx) >= blocker.halfX || Math.abs(dz) >= blocker.halfZ) return;
+        const escapeX = blocker.halfX - Math.abs(dx);
+        const escapeZ = blocker.halfZ - Math.abs(dz);
+        if (escapeX < escapeZ) {
+          const direction = Math.abs(dx) > .001 ? Math.sign(dx) : Math.sign(position.x - look.x) || 1;
+          position.x = blocker.x + direction * (blocker.halfX + padding);
+        } else {
+          const direction = Math.abs(dz) > .001 ? Math.sign(dz) : Math.sign(position.z - look.z) || 1;
+          position.z = blocker.z + direction * (blocker.halfZ + padding);
+        }
+      });
+    }
+    return position;
+  };
+  const resolveTownLineOfSight = (position, target, padding = .62) => {
+    const blockers = worldRoot?.userData.cameraBlockers || [];
+    blockers.forEach(blocker => {
+      let enter = 0;
+      let exit = 1;
+      for (const axis of ['x', 'z']) {
+        const start = target[axis];
+        const delta = position[axis] - start;
+        const extent = axis === 'x' ? blocker.halfX : blocker.halfZ;
+        const center = blocker[axis];
+        const min = center - extent - .16;
+        const max = center + extent + .16;
+        if (Math.abs(delta) < .0001) {
+          if (start < min || start > max) { enter = 2; break; }
+          continue;
+        }
+        let near = (min - start) / delta;
+        let far = (max - start) / delta;
+        if (near > far) [near, far] = [far, near];
+        enter = Math.max(enter, near);
+        exit = Math.min(exit, far);
+      }
+      if (enter < 0 || enter > 1 || enter > exit) return;
+      const sightHeight = target.y + (position.y - target.y) * enter;
+      const clearance = blocker.height + padding;
+      if (sightHeight >= clearance) return;
+      const requiredHeight = target.y + (clearance - target.y) / Math.max(enter, .16);
+      position.y = Math.min(Math.max(position.y, requiredHeight), 26);
+    });
+    return position;
+  };
+  resolveTownCameraCollision(desired);
+  resolveTownLineOfSight(desired, look);
+
+  const returningToManualView = phase === 'playing' && manualCamera.enabled
+    && !residentAction && !directPokeAction && !(cameraReaction > 0 && catAction);
+  if (returningToManualView && cameraCutPending && !manualCamera.snapPending) cameraCutPending = false;
+
   if (cameraCutPending) {
     camera.position.copy(desired);
     cameraLook.copy(look);
     camera.fov = desiredFov;
     cameraCutPending = false;
+    manualCamera.snapPending = false;
   }
   const follow = 1 - Math.exp(-dt * followSpeed);
   camera.position.lerp(desired, follow);
+  resolveTownCameraCollision(camera.position, .28);
   cameraLook.lerp(look, 1 - Math.exp(-dt * (cameraReaction > 0 || directPokeAction ? 6.5 : 3.2)));
+  resolveTownLineOfSight(camera.position, cameraLook, .42);
   camera.fov = THREE.MathUtils.lerp(camera.fov, desiredFov, 1 - Math.exp(-dt * 4));
   camera.updateProjectionMatrix();
   if (cameraShake > .001) {
@@ -2478,6 +4281,7 @@ function updateCamera(dt) {
   camera.lookAt(cameraLook);
 }
 
+let debugPerformanceFrame = 0;
 function animate() {
   requestAnimationFrame(animate);
   const dt = Math.min(clock.getDelta(), .05);
@@ -2511,48 +4315,203 @@ function animate() {
       cloud.position.x += dt * (.15 + cloud.userData.phase * .015);
       cloud.position.y += Math.sin(t * .3 + cloud.userData.phase) * dt * .018;
       if (cloud.position.x > 23) cloud.position.x = -23;
+      const cameraClearance = cloud.position.distanceTo(camera.position);
+      const cameraFade = THREE.MathUtils.smoothstep(cameraClearance, 4.8, 9.2);
+      if (cloud.userData.material) cloud.userData.material.opacity = .62 * cameraFade;
+      cloud.visible = cameraFade > .015;
     });
   }
   if (phase === 'playing') {
+    updateResidentAction(dt);
     updateObstacles(dt, t);
     updateCat(dt);
+    updateTownResidents(dt, t);
     animateCharacter(cat, t, true);
+    updateHeldResident(dt);
   } else if (phase === 'intro') updateIntro(t);
-  else if (phase === 'result') animateCharacter(cat, t);
+  else if (phase === 'result') residentWalkers.forEach(walker => animateCharacter(walker.object, t));
   updateParticles(dt);
-  sound.update(phase === 'playing', catMood);
+  sound.update(phase === 'playing', residentProgress.state[selectedResidentId]?.mood ?? catMood);
   updateCamera(dt);
+  camera.updateMatrixWorld();
+  updateTargetMarker();
   updateEnvironment(dt);
   sun.castShadow = sun.intensity > .35;
   renderer.render(scene, camera);
+  if (import.meta.env.DEV && ++debugPerformanceFrame % 30 === 0) {
+    document.documentElement.dataset.renderCalls = String(renderer.info.render.calls);
+    document.documentElement.dataset.renderTriangles = String(renderer.info.render.triangles);
+    document.documentElement.dataset.renderGeometries = String(renderer.info.memory.geometries);
+    document.documentElement.dataset.renderTextures = String(renderer.info.memory.textures);
+  }
 }
 
-canvas.addEventListener('pointermove', event => { if (phase === 'playing') updatePointer(event); });
+canvas.addEventListener('pointermove', event => {
+  if (event.pointerType === 'touch' && cameraTouchPointers.has(event.pointerId)) {
+    cameraTouchPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (manualCamera.touchGesture) {
+      updateManualPinch();
+      event.preventDefault();
+      return;
+    }
+  }
+  if (phase !== 'playing') return;
+  if (updateManualCameraDrag(event)) return;
+  if (pointerGesture?.grab) {
+    updateResidentGrab(event);
+    return;
+  }
+  if (pointerGesture) {
+    pointerGesture.lastX = event.clientX;
+    pointerGesture.lastY = event.clientY;
+    return;
+  }
+  updatePointer(event);
+});
 canvas.addEventListener('pointerdown', event => {
   if (phase !== 'playing') return;
+  if (event.pointerType === 'touch') {
+    cameraTouchPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (cameraTouchPointers.size >= 2) {
+      try { canvas.setPointerCapture?.(event.pointerId); } catch { /* synthetic or already released pointer */ }
+      startManualPinch();
+      event.preventDefault();
+      return;
+    }
+  }
+  if (event.button === 2 || (event.button === 0 && event.altKey)) {
+    beginManualCameraDrag(event, false);
+    return;
+  }
   setPointerRay(event);
-  const catHit = hitTestCat();
+  const characterHit = hitTestCharacter(event);
   if (catAction) {
-    if (catHit && catHit.zone !== 'belly') boopCat();
+    if (characterHit?.target === cat && characterHit.zone !== 'belly') boopCat();
     else showToast('ほっぺを直接ぷにっとしてね');
     return;
   }
-  if (directPokeAction) return;
-  if (catHit) {
-    if (catHit.zone) startDirectPoke(catHit.zone, event);
-    else showToast('ほっぺかお腹をつんつんしてね');
+  if (anyResidentBusy()) return;
+  if (characterHit) {
+    selectResident(characterHit.residentId, true);
+    if (selectedAction === 'block') {
+      showToast(`${RESIDENT_CONFIG[characterHit.residentId].name}の進む道に障害物を置こう`);
+      return;
+    }
+    if (selectedAction === 'flick' && beginResidentGrab(characterHit, event)) return;
+    pointerGesture = {
+      hit: characterHit,
+      startX: event.clientX,
+      startY: event.clientY,
+      lastX: event.clientX,
+      lastY: event.clientY,
+      startedAt: performance.now(),
+      pointerId: event.pointerId,
+      action: selectedAction,
+    };
+    canvas.setPointerCapture?.(event.pointerId);
+    event.preventDefault();
     return;
   }
-  if (updatePointer(event)) placeSelected();
+  if (manualCamera.enabled) {
+    beginManualCameraDrag(event, true);
+    return;
+  }
+  if (selectedAction === 'block') {
+    if (event.pointerType === 'touch') {
+      pointerGesture = {
+        ground: true,
+        startX: event.clientX,
+        startY: event.clientY,
+        lastX: event.clientX,
+        lastY: event.clientY,
+        startedAt: performance.now(),
+        pointerId: event.pointerId,
+        action: 'block',
+      };
+      canvas.setPointerCapture?.(event.pointerId);
+      event.preventDefault();
+    } else if (updatePointer(event)) placeSelected();
+  } else showToast('街のキャラをタップして、ちょっかいを出そう');
+});
+canvas.addEventListener('pointerup', event => {
+  if (event.pointerType === 'touch' && cameraTouchPointers.has(event.pointerId)) {
+    cameraTouchPointers.delete(event.pointerId);
+    if (manualCamera.touchGesture) {
+      try { canvas.releasePointerCapture?.(event.pointerId); } catch { /* already released */ }
+      if (cameraTouchPointers.size < 2) manualCamera.pinchDistance = 0;
+      if (cameraTouchPointers.size === 0) {
+        manualCamera.touchGesture = false;
+        app.classList.remove('is-camera-dragging');
+      }
+      event.preventDefault();
+      return;
+    }
+  }
+  if (finishManualCameraDrag(event)) return;
+  if (!pointerGesture) return;
+  const gesture = pointerGesture;
+  if (gesture.grab) {
+    releaseResidentGrab(event, false);
+    pointerGesture = null;
+    try { canvas.releasePointerCapture?.(gesture.pointerId); } catch { /* already released */ }
+    return;
+  }
+  pointerGesture = null;
+  try { canvas.releasePointerCapture?.(gesture.pointerId); } catch { /* already released */ }
+  const travel = Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY);
+  if (gesture.ground) {
+    if (travel < 12 && updatePointer(event)) placeSelected();
+    return;
+  }
+  const duration = performance.now() - gesture.startedAt;
+  const kind = gesture.action === 'flick' || (travel >= (compactViewport ? 28 : 36) && duration <= 650) ? 'flick' : 'poke';
+  const { target, zone } = gesture.hit;
+  if (target === cat && kind === 'poke') {
+    selectResident('komugi', false);
+    startDirectPoke(zone, event);
+  } else startResidentAction(target, kind, zone, event);
+});
+canvas.addEventListener('pointercancel', event => {
+  if (event.pointerType === 'touch') cameraTouchPointers.delete(event.pointerId);
+  if (finishManualCameraDrag(event, true)) return;
+  if (pointerGesture?.pointerId === event.pointerId) {
+    if (pointerGesture.grab) releaseResidentGrab(event, true);
+    pointerGesture = null;
+  }
+  if (manualCamera.touchGesture && cameraTouchPointers.size === 0) {
+    manualCamera.touchGesture = false;
+    manualCamera.pinchDistance = 0;
+    app.classList.remove('is-camera-dragging');
+  }
 });
 canvas.addEventListener('pointerleave', () => { if (ghost) ghost.visible = false; app.classList.remove('is-cat-hover'); });
+canvas.addEventListener('contextmenu', event => event.preventDefault());
+canvas.addEventListener('wheel', event => {
+  if (phase !== 'playing') return;
+  setManualCamera(true);
+  manualCamera.distance = THREE.MathUtils.clamp(
+    manualCamera.distance * Math.exp(event.deltaY * .00115),
+    manualCamera.minDistance,
+    manualCamera.maxDistance,
+  );
+  event.preventDefault();
+}, { passive: false });
 document.querySelectorAll('.item-card').forEach(el => el.addEventListener('click', () => selectItem(el.dataset.item)));
+actionButtons.forEach(button => button.addEventListener('click', () => setSelectedAction(button.dataset.action)));
+residentCards.forEach(card => card.addEventListener('click', () => selectResident(card.dataset.residentCard, true)));
+document.querySelectorAll('[data-give-treat]').forEach(button => button.addEventListener('click', () => giveTreatToResident(button.dataset.giveTreat)));
+document.querySelector('#rewardGiveButton')?.addEventListener('click', () => giveTreatToResident(selectedResidentId));
+document.querySelector('#rewardModalClose')?.addEventListener('click', () => { document.querySelector('#rewardModal').hidden = true; });
 document.querySelector('#startButton').addEventListener('click', startGame);
 document.querySelector('#retryButton').addEventListener('click', () => resetGame(true));
 boopButton.addEventListener('click', boopCat);
 document.querySelector('#pauseButton').addEventListener('click', () => togglePause());
 document.querySelector('#resumeButton').addEventListener('click', () => togglePause(false));
 document.querySelector('#brandButton').addEventListener('click', showIntro);
+cameraModeButton?.addEventListener('click', () => setManualCamera(!manualCamera.enabled));
+cameraResetButton?.addEventListener('click', () => resetManualCamera());
+cameraNearButton?.addEventListener('click', () => nudgeManualCamera(-2.2));
+cameraFarButton?.addEventListener('click', () => nudgeManualCamera(2.6));
 document.querySelector('#soundButton').addEventListener('click', () => {
   soundOn = !soundOn;
   sound.setEnabled(soundOn);
@@ -2562,7 +4521,24 @@ document.querySelector('#soundButton').addEventListener('click', () => {
 
 window.addEventListener('keydown', event => {
   if (event.code === 'Space') { event.preventDefault(); togglePause(); }
-  if (event.key >= '1' && event.key <= '4') selectItem(['cone','box','cow','goat'][Number(event.key)-1]);
+  if (event.key === '1' || event.key === '2') selectItem(['cone','box'][Number(event.key)-1]);
+  if (event.key.toLowerCase() === 'q') setSelectedAction('block');
+  if (event.key.toLowerCase() === 'w') setSelectedAction('poke');
+  if (event.key.toLowerCase() === 'e') setSelectedAction('flick');
+  if (event.key.toLowerCase() === 'c' && phase === 'playing') setManualCamera(!manualCamera.enabled);
+  if (event.key.toLowerCase() === 'r' && phase === 'playing' && manualCamera.enabled) resetManualCamera();
+  if ((event.key === '+' || event.key === '=') && phase === 'playing') { nudgeManualCamera(-1.8); event.preventDefault(); }
+  if ((event.key === '-' || event.key === '_') && phase === 'playing') { nudgeManualCamera(2.1); event.preventDefault(); }
+  if (manualCamera.enabled && phase === 'playing') {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      manualCamera.yaw += event.key === 'ArrowLeft' ? .16 : -.16;
+      event.preventDefault();
+    }
+    if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+      manualCamera.pitch = THREE.MathUtils.clamp(manualCamera.pitch + (event.key === 'ArrowUp' ? .1 : -.1), .12, 1.24);
+      event.preventDefault();
+    }
+  }
 });
 window.addEventListener('resize', () => {
   compactViewport = detectCompactViewport();
@@ -2572,8 +4548,11 @@ window.addEventListener('resize', () => {
   renderer.setPixelRatio(Math.min(devicePixelRatio, compactViewport ? 1.4 : 2));
   renderer.shadowMap.autoUpdate = !compactViewport;
   renderer.shadowMap.needsUpdate = true;
+  residentWalkers.forEach(walker => setupCatPokeTargets(walker.object));
 });
 document.addEventListener('visibilitychange', () => { if (document.hidden && phase === 'playing') togglePause(true); });
 
 updateStockUI();
+setSelectedAction('poke', false);
+selectResident('komugi', false);
 animate();

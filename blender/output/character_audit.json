@@ -1,0 +1,75 @@
+{
+  "status": "PASS",
+  "characters": {
+    "komugi": {
+      "status": "PASS",
+      "checks": {
+        "file_exists": true,
+        "required_nodes": true,
+        "forbidden_visible_meshes": true,
+        "reference_path": true,
+        "approved_views": true,
+        "triangle_budget": true
+      },
+      "missing_nodes": [],
+      "forbidden_meshes": [],
+      "design_version": "komugi-turnaround-3",
+      "reference": "references/characters/komugi-turnaround.png",
+      "approved_views": [
+        "back",
+        "front",
+        "right"
+      ],
+      "meshes": 38,
+      "materials": 6,
+      "triangles": 31692,
+      "bytes": 764168
+    },
+    "mochiushi": {
+      "status": "PASS",
+      "checks": {
+        "file_exists": true,
+        "required_nodes": true,
+        "forbidden_visible_meshes": true,
+        "reference_path": true,
+        "approved_views": true,
+        "triangle_budget": true
+      },
+      "missing_nodes": [],
+      "forbidden_meshes": [],
+      "design_version": "mochiushi-turnaround-3",
+      "reference": "references/characters/mochiushi-turnaround.png",
+      "approved_views": [
+        "back",
+        "front",
+        "right"
+      ],
+      "meshes": 37,
+      "materials": 5,
+      "triangles": 32044,
+      "bytes": 747400
+    },
+    "mofujii": {
+      "status": "PASS",
+      "checks": {
+        "file_exists": true,
+        "required_nodes": true,
+        "forbidden_visible_meshes": true,
+        "reference_path": true,
+        "approved_views": true,
+        "triangle_budget": true
+      },
+      "missing_nodes": [],
+      "forbidden_meshes": [],
+      "design_version": "mofujii-front-authority-3",
+      "reference": "references/characters/mofujii-front-reference.png",
+      "approved_views": [
+        "front"
+      ],
+      "meshes": 24,
+      "materials": 7,
+      "triangles": 36616,
+      "bytes": 836508
+    }
+  }
+}
